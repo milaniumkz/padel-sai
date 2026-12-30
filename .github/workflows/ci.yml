@@ -95,3 +95,31 @@ jobs:
           args=()
           if [ -n "${FCM_DEFINE_FILE:-}" ]; then args+=(--dart-define-from-file="$FCM_DEFINE_FILE"); fi
           flutter build ios --debug --no-codesign --dart-define=API_BASE_URL=https://example.invalid "${args[@]}"
+  small-vps-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SAI_IMAGE: padel-sai-api:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build deployable amd64 image outside VPS
+        run: docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$SAI_IMAGE" backend
+      - name: Verify actual low-resource Compose limits and synthetic Chromium
+        run: ./scripts/qa-small-vps.sh
+      - name: Package image and checksum for explicitly approved deployment
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p artifact
+          DockerImageID=$(docker image inspect --format '{{.Id}}' "$SAI_IMAGE")
+          printf '%s\n' "$SAI_IMAGE" "$DockerImageID" "$GITHUB_SHA" > artifact/image-identity.txt
+          docker save "$SAI_IMAGE" | gzip -1 > artifact/padel-sai-api.tar.gz
+          (cd artifact && sha256sum padel-sai-api.tar.gz > SHA256SUMS)
+          cp compose.production.yaml artifact/
+          du -h artifact/padel-sai-api.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: padel-sai-vps-${{ github.sha }}
+          path: artifact/
+          compression-level: 0
+          retention-days: 3

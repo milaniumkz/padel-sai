@@ -1,0 +1,109 @@
+# Small single-node Hoster.kz trial: 1 vCPU, 2 GiB RAM, 25 GB disk.
+# Requires a verified prebuilt image loaded from CI. No compiler/build on VPS.
+x-logging: &bounded-logs
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    command:
+      - postgres
+      - -c
+      - max_connections=20
+      - -c
+      - shared_buffers=96MB
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - effective_cache_size=256MB
+      - -c
+      - max_parallel_workers_per_gather=0
+      - -c
+      - max_parallel_workers=0
+      - -c
+      - log_min_duration_statement=-1
+      - -c
+      - log_statement=none
+      - -c
+      - log_min_error_statement=panic
+    mem_limit: 384m
+    memswap_limit: 448m
+    cpus: "0.30"
+    pids_limit: 96
+    shm_size: 96m
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: "on-failure:3"
+    logging: *bounded-logs
+  migrate:
+    image: ${SAI_IMAGE:?Load the verified CI image and set SAI_IMAGE}
+    pull_policy: never
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+      NODE_OPTIONS: --max-old-space-size=192
+      DB_POOL_MAX: "2"
+    command: ["node", "dist/migrate.js"]
+    mem_limit: 256m
+    memswap_limit: 320m
+    cpus: "0.40"
+    pids_limit: 64
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+    logging: *bounded-logs
+  api:
+    image: ${SAI_IMAGE:?Load the verified CI image and set SAI_IMAGE}
+    pull_policy: never
+    env_file: .env
+    environment:
+      NODE_OPTIONS: --max-old-space-size=256
+      DB_POOL_MAX: "6"
+      WHATSAPP_TMP_DIR: /run/whatsapp
+      CHROMIUM_PATH: /usr/bin/chromium
+      CHROMIUM_NO_SANDBOX: "1"
+      WHATSAPP_CONNECT_COOLDOWN_MS: "60000"
+      WHATSAPP_SESSION_MAX_BYTES: "67108864"
+      HOME: /tmp
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports: ["127.0.0.1:${SAI_PORT:-3000}:3000"]
+    mem_limit: 1250m
+    memswap_limit: 1400m
+    cpus: "0.70"
+    pids_limit: 180
+    shm_size: 64m
+    tmpfs:
+      - /run/whatsapp:uid=1000,gid=1000,mode=0700,size=384m
+      - /tmp:uid=1000,gid=1000,mode=0700,size=128m
+    read_only: true
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 25s
+    restart: "on-failure:3"
+    healthcheck:
+      test: ["CMD","node","-e","fetch('http://127.0.0.1:3000/api/v1/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging: *bounded-logs
+volumes:
+  pgdata:

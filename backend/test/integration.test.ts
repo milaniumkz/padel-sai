@@ -109,3 +109,28 @@ test('web push registration is limited to authenticated clients and revoked with
  const second=await db.query("SELECT active FROM push_devices WHERE client_id=$1",[c.user.id]);
  assert.equal(second.rows[0].active,false);
 });
+
+test('WhatsApp lifecycle single instance, serialized cleanup and retry cooldown without external connection',async()=>{
+ const {EventEmitter}=await import('node:events');const {mkdtemp,rm}=await import('node:fs/promises');const {tmpdir}=await import('node:os');const {join}=await import('node:path');
+ const root=await mkdtemp(join(tmpdir(),'sai-wa-fake-'));const env={...process.env};let created=0,destroyed=0;let fake:any;
+ class FakeClient extends EventEmitter{async initialize(){}async destroy(){destroyed++;}async logout(){}}
+ class FakeWhatsApp extends WhatsAppService{protected createClient(_options:any):any{created++;fake=new FakeClient();return fake;}}
+ const service=new FakeWhatsApp();
+ try{process.env.OTP_PROVIDER='whatsapp-web';process.env.WHATSAPP_TMP_DIR=root;process.env.WHATSAPP_SESSION_KEY=Buffer.alloc(32,1).toString('base64');process.env.WHATSAPP_CONNECT_COOLDOWN_MS='60000';
+ await Promise.all(Array.from({length:12},()=>service.connect()));assert.equal(created,1);
+ fake.emit('auth_failure');await assert.rejects(service.connect(),/WHATSAPP_RETRY_COOLDOWN/);assert.equal(destroyed,1);assert.equal(created,1);assert.ok(service.status().retryAfterSeconds>0);
+ await service.disconnect();await service.onModuleDestroy();assert.equal(destroyed,1);
+ }finally{await service.onModuleDestroy();process.env=env;await rm(root,{recursive:true,force:true});}
+});
+test('encrypted WhatsApp archive preserves previous successful backup on size limit',async()=>{
+ const {EncryptedStore}=await import('../src/whatsapp');const {mkdtemp,rm,writeFile,readFile}=await import('node:fs/promises');const {tmpdir}=await import('node:os');const {join}=await import('node:path');
+ const root=await mkdtemp(join(tmpdir(),'sai-wa-archive-'));const previous=process.env.WHATSAPP_SESSION_MAX_BYTES;
+ const store=new EncryptedStore(root,Buffer.alloc(32,2));const name='synthetic-archive';const archive=join(root,name+'.zip');
+ try{
+ process.env.WHATSAPP_SESSION_MAX_BYTES='1048576';
+ const bytes=Buffer.from('synthetic session sample; no real credentials');await writeFile(archive,bytes);await store.save({session:name});
+ const row=await db.query('SELECT ciphertext FROM whatsapp_session WHERE session_name=$1',[name]);assert.notDeepEqual(row.rows[0].ciphertext,bytes);
+ await writeFile(archive,Buffer.alloc(1048577));await assert.rejects(store.save({session:name}),/SESSION_ARCHIVE_TOO_LARGE/);
+ const restored=join(root,'restored.zip');await store.extract({session:name,path:restored});assert.deepEqual(await readFile(restored),bytes);
+ }finally{await store.delete({session:name});await rm(root,{recursive:true,force:true});if(previous===undefined)delete process.env.WHATSAPP_SESSION_MAX_BYTES;else process.env.WHATSAPP_SESSION_MAX_BYTES=previous;}
+});
