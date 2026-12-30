@@ -1,0 +1,1868 @@
+import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+import 'package:uuid/uuid.dart';
+import 'api.dart';
+
+const ink = Color(0xff111923),
+    lime = Color(0xffd4f34a),
+    cream = Color(0xfff9f6f1),
+    tile = Color(0xffeeece9),
+    blue = Color(0xff346ddb);
+void main() =>
+    runApp(PadelApp(api: HttpClubApi(), store: SecureSessionStore()));
+String money(dynamic v) => '${v ?? 0} ₸';
+DateTime clubTime(String input) =>
+    DateTime.parse(input).toUtc().add(const Duration(hours: 5));
+String two(int n) => n.toString().padLeft(2, '0');
+String hm(String input) {
+  final d = clubTime(input);
+  return '${two(d.hour)}:${two(d.minute)}';
+}
+
+String dmy(String input) {
+  final d = clubTime(input);
+  return '${two(d.day)}.${two(d.month)}.${d.year}';
+}
+
+String ymd(DateTime d) => '${d.year}-${two(d.month)}-${two(d.day)}';
+String readableError(Object e, bool kk) {
+  final code = e is ApiError ? e.code : 'REQUEST_FAILED';
+  final messages = <String, List<String>>{
+    'NETWORK_TIMEOUT': [
+      'Связь прервалась. Повторите запрос.',
+      'Байланыс үзілді. Қайталаңыз.',
+    ],
+    'NETWORK_UNAVAILABLE': [
+      'Нет связи. Проверьте интернет.',
+      'Байланыс жоқ. Интернетті тексеріңіз.',
+    ],
+    'SLOT_TAKEN': [
+      'Это время уже заняли. Выберите другой интервал.',
+      'Бұл уақыт бос емес. Басқа уақытты таңдаңыз.',
+    ],
+    'PRICE_CHANGED': [
+      'Цена изменилась. Обновите расписание.',
+      'Баға өзгерді. Кестені жаңартыңыз.',
+    ],
+    'OTP_INVALID_OR_EXPIRED': [
+      'Код неверный или истёк.',
+      'Код қате немесе мерзімі өтті.',
+    ],
+    'OTP_DELIVERY_UNAVAILABLE': [
+      'WhatsApp недоступен. Обратитесь в клуб.',
+      'WhatsApp қолжетімсіз. Клубқа хабарласыңыз.',
+    ],
+    'RATE_LIMIT': [
+      'Слишком много попыток. Попробуйте позже.',
+      'Тым көп әрекет. Кейінірек қайталаңыз.',
+    ],
+    'CANCELLATION_DEADLINE': [
+      'Срок отмены истёк. Обратитесь на ресепшен.',
+      'Бас тарту мерзімі өтті. Ресепшенге хабарласыңыз.',
+    ],
+    'SERVER_NOT_CONFIGURED': [
+      'Сервер ещё не настроен.',
+      'Сервер орнатылмаған.',
+    ],
+    'PAID_BOOKING_REQUIRES_STAFF_REVIEW': [
+      'Оплаченную бронь отменяет сотрудник клуба.',
+      'Төленген броньды клуб қызметкері жояды.',
+    ],
+  };
+  return (messages[code] ??
+      [
+        'Не удалось выполнить действие. Попробуйте ещё раз.',
+        'Әрекет орындалмады. Қайталап көріңіз.',
+      ])[kk ? 1 : 0];
+}
+
+class PadelApp extends StatefulWidget {
+  final ClubApi api;
+  final SessionStore store;
+  const PadelApp({super.key, required this.api, required this.store});
+  @override
+  State<PadelApp> createState() => _PadelAppState();
+}
+
+class _PadelAppState extends State<PadelApp> {
+  Json? me;
+  bool busy = true;
+  bool kk = false;
+  bool offline = false;
+  ClubApi get api => widget.api;
+  @override
+  void initState() {
+    super.initState();
+    restore();
+  }
+
+  Future<void> restore() async {
+    try {
+      kk = await widget.store.read('lang') == 'kk';
+      api.token = await widget.store.read('token');
+      if (api.token != null) {
+        try {
+          me = Map<String, dynamic>.from(await api.get('me'));
+          kk = me?['user']?['language'] == 'kk';
+        } catch (e) {
+          if (e is ApiError && e.status == 401) {
+            await widget.store.write('token', null);
+            api.token = null;
+          } else {
+            offline = true;
+          }
+        }
+      }
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> login(Json result) async {
+    api.token = result['token'];
+    await widget.store.write('token', api.token);
+    await refresh();
+  }
+
+  Future<void> refresh() async {
+    try {
+      final x = Map<String, dynamic>.from(await api.get('me'));
+      if (mounted) {
+        setState(() {
+          me = x;
+          offline = false;
+          kk = x['user']['language'] == 'kk';
+        });
+      }
+    } catch (e) {
+      if (e is ApiError && e.status == 401) {
+        await clearSession();
+      } else {
+        if (mounted) setState(() => offline = true);
+        rethrow;
+      }
+    }
+  }
+
+  Future<void> clearSession() async {
+    api.token = null;
+    await widget.store.write('token', null);
+    await widget.store.write('pending_booking', null);
+    if (mounted) {
+      setState(() {
+        me = null;
+        offline = false;
+      });
+    }
+  }
+
+  Future<void> logout() async {
+    try {
+      await api.post('auth/logout', {});
+    } finally {
+      await clearSession();
+    }
+  }
+
+  void language(bool value) {
+    setState(() => kk = value);
+    unawaited(widget.store.write('lang', value ? 'kk' : 'ru'));
+  }
+
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+    title: 'PADEL SAI',
+    debugShowCheckedModeBanner: false,
+    locale: Locale(kk ? 'kk' : 'ru'),
+    localizationsDelegates: const [
+      GlobalMaterialLocalizations.delegate,
+      GlobalWidgetsLocalizations.delegate,
+      GlobalCupertinoLocalizations.delegate,
+    ],
+    supportedLocales: const [Locale('ru'), Locale('kk')],
+    theme: ThemeData(
+      useMaterial3: true,
+      brightness: Brightness.light,
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: lime,
+        primary: ink,
+        surface: cream,
+      ),
+      scaffoldBackgroundColor: cream,
+      fontFamily: 'sans-serif',
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          backgroundColor: lime,
+          foregroundColor: ink,
+          minimumSize: const Size.fromHeight(58),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(17),
+          ),
+        ),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: tile,
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: BorderSide.none,
+        ),
+      ),
+    ),
+    home: busy
+        ? const Scaffold(
+            backgroundColor: ink,
+            body: Center(child: CircularProgressIndicator(color: lime)),
+          )
+        : me != null
+        ? ClubShell(
+            api: api,
+            store: widget.store,
+            me: me!,
+            kk: kk,
+            refresh: refresh,
+            logout: logout,
+            changeLanguage: language,
+            onExpired: clearSession,
+          )
+        : offline && api.token != null
+        ? Scaffold(
+            backgroundColor: ink,
+            body: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      kk ? 'Байланыс жоқ' : 'Нет соединения',
+                      style: const TextStyle(color: Colors.white, fontSize: 24),
+                    ),
+                    const SizedBox(height: 20),
+                    FilledButton(
+                      onPressed: () async {
+                        try {
+                          await refresh();
+                        } catch (_) {}
+                      },
+                      child: Text(kk ? 'Қайталау' : 'Повторить'),
+                    ),
+                    TextButton(
+                      onPressed: clearSession,
+                      child: Text(
+                        kk ? 'Шығу' : 'Выйти',
+                        style: const TextStyle(color: lime),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          )
+        : LoginScreen(
+            api: api,
+            kk: kk,
+            onLogin: login,
+            changeLanguage: language,
+          ),
+  );
+}
+
+class LoginScreen extends StatefulWidget {
+  final ClubApi api;
+  final bool kk;
+  final Future<void> Function(Json) onLogin;
+  final ValueChanged<bool> changeLanguage;
+  const LoginScreen({
+    super.key,
+    required this.api,
+    required this.kk,
+    required this.onLogin,
+    required this.changeLanguage,
+  });
+  @override
+  State<LoginScreen> createState() => _LoginState();
+}
+
+class _LoginState extends State<LoginScreen> {
+  final phone = TextEditingController(text: '+7'),
+      code = TextEditingController();
+  String? challenge;
+  bool consent = false, busy = false;
+  String? error;
+  String t(String ru, String kk) => widget.kk ? kk : ru;
+  Future<void> go() async {
+    if (busy || !consent) return;
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      if (challenge == null) {
+        final r = await widget.api.post('auth/request', {'phone': phone.text});
+        if (mounted) setState(() => challenge = r['challengeId']);
+      } else {
+        final r = await widget.api.post('auth/verify', {
+          'phone': phone.text,
+          'code': code.text,
+          'challengeId': challenge,
+          'accept': consent,
+        });
+        await widget.onLogin(Map<String, dynamic>.from(r));
+      }
+    } catch (e) {
+      if (mounted) setState(() => error = readableError(e, widget.kk));
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    phone.dispose();
+    code.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext c) => Scaffold(
+    backgroundColor: ink,
+    body: SafeArea(
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 480),
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.all(24),
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'PADEL SAI',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w900,
+                      fontSize: 28,
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => widget.changeLanguage(!widget.kk),
+                    child: Text(
+                      widget.kk ? 'RU' : 'ҚАЗ',
+                      style: const TextStyle(color: lime),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              Text(
+                t('Клуб в твоём телефоне', 'Клуб телефоныңда'),
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 32,
+                  fontWeight: FontWeight.w800,
+                  height: 1.1,
+                ),
+              ),
+              const SizedBox(height: 24),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(22),
+                child: Image.asset(
+                  'assets/court.png',
+                  fit: BoxFit.cover,
+                  height: 175,
+                ),
+              ),
+              const SizedBox(height: 20),
+              Container(
+                decoration: BoxDecoration(
+                  color: cream,
+                  borderRadius: BorderRadius.circular(22),
+                ),
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      challenge == null
+                          ? t('Войти в клуб', 'Кіру')
+                          : t('Код из WhatsApp', 'WhatsApp коды'),
+                      style: const TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: challenge == null ? phone : code,
+                      keyboardType: challenge == null
+                          ? TextInputType.phone
+                          : TextInputType.number,
+                      autofillHints: challenge == null
+                          ? const [AutofillHints.telephoneNumber]
+                          : const [AutofillHints.oneTimeCode],
+                      maxLength: challenge == null ? 16 : 6,
+                      decoration: InputDecoration(
+                        labelText: challenge == null
+                            ? t('Номер телефона', 'Телефон нөмірі')
+                            : t('6 цифр', '6 сан'),
+                      ),
+                    ),
+                    if (challenge == null)
+                      CheckboxListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        value: consent,
+                        onChanged: (v) => setState(() => consent = v ?? false),
+                        title: Text(
+                          t(
+                            'Согласен с условиями и политикой обработки данных для входа и бронирования.',
+                            'Кіру және брондау үшін деректерді өңдеу шарттарымен келісемін.',
+                          ),
+                        ),
+                      ),
+                    TextButton(
+                      onPressed: () => showDialog(
+                        context: c,
+                        builder: (c) => AlertDialog(
+                          title: Text(
+                            t('Данные и условия', 'Деректер мен шарттар'),
+                          ),
+                          content: Text(
+                            t(
+                              'Используем номер для кода, имя для клубного кабинета, бронирования и абонемент для обслуживания. Бонусы не являются деньгами. Оплата производится в клубе. Запрос удаления доступен в профиле.',
+                              'Код үшін телефон нөмірі, қызмет көрсету үшін ат, брондау және абонемент қолданылады. Бонустар ақша емес. Төлем клубта. Жою сұранысы профильде.',
+                            ),
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(c),
+                              child: const Text('OK'),
+                            ),
+                          ],
+                        ),
+                      ),
+                      child: Text(
+                        t('Условия и данные', 'Шарттар мен деректер'),
+                      ),
+                    ),
+                    if (error != null)
+                      Text(error!, style: const TextStyle(color: Colors.red)),
+                    const SizedBox(height: 10),
+                    FilledButton(
+                      onPressed: busy || !consent ? null : go,
+                      child: Text(
+                        busy
+                            ? t('Подождите…', 'Күтіңіз…')
+                            : challenge == null
+                            ? t('Получить код в WhatsApp', 'WhatsApp кодын алу')
+                            : t('Войти', 'Кіру'),
+                      ),
+                    ),
+                    if (challenge != null)
+                      TextButton(
+                        onPressed: busy
+                            ? null
+                            : () => setState(() {
+                                challenge = null;
+                                code.clear();
+                                error = null;
+                              }),
+                        child: Text(
+                          t(
+                            'Изменить номер / повторить',
+                            'Нөмірді ауыстыру / қайталау',
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+class ClubShell extends StatefulWidget {
+  final ClubApi api;
+  final SessionStore store;
+  final Json me;
+  final bool kk;
+  final Future<void> Function() refresh, logout, onExpired;
+  final ValueChanged<bool> changeLanguage;
+  const ClubShell({
+    super.key,
+    required this.api,
+    required this.store,
+    required this.me,
+    required this.kk,
+    required this.refresh,
+    required this.logout,
+    required this.changeLanguage,
+    required this.onExpired,
+  });
+  @override
+  State<ClubShell> createState() => _ClubState();
+}
+
+class _ClubState extends State<ClubShell> {
+  int index = 0;
+  String? err;
+  bool loading = false;
+  String t(String a, String b) => widget.kk ? b : a;
+  Json get user => Map<String, dynamic>.from(widget.me['user'] ?? {});
+  Json? get member => widget.me['membership'] == null
+      ? null
+      : Map<String, dynamic>.from(widget.me['membership']);
+  Json? get next => widget.me['upcoming'] == null
+      ? null
+      : Map<String, dynamic>.from(widget.me['upcoming']);
+  Future<void> action(Future<void> Function() f) async {
+    if (loading) return;
+    setState(() => loading = true);
+    try {
+      await f();
+    } catch (e) {
+      if (e is ApiError && e.status == 401) {
+        await widget.onExpired();
+      } else if (mounted) {
+        setState(() => err = readableError(e, widget.kk));
+      }
+    } finally {
+      if (mounted) setState(() => loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext c) {
+    final titles = [
+      t(
+        'Привет, ${user['name'] ?? t('игрок', 'ойыншы')}!',
+        'Сәлем, ${user['name'] ?? 'ойыншы'}!',
+      ),
+      t('Бронирование', 'Брондау'),
+      t('Мой абонемент', 'Абонементім'),
+      t('Мои бонусы', 'Бонустарым'),
+    ];
+    return Scaffold(
+      backgroundColor: ink,
+      body: SafeArea(
+        bottom: false,
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 18, 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'PADEL SAI',
+                          style: TextStyle(
+                            fontSize: 23,
+                            color: Colors.white,
+                            fontWeight: FontWeight.w900,
+                            letterSpacing: -.8,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: inbox,
+                        icon: const Icon(
+                          Icons.notifications_none,
+                          color: Colors.white,
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: profile,
+                        icon: const Icon(
+                          Icons.account_circle_outlined,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    titles[index],
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w800,
+                      fontSize: 29,
+                      letterSpacing: -1.1,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: ClipRRect(
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(24),
+                ),
+                child: Container(
+                  color: cream,
+                  child: IndexedStack(
+                    index: index,
+                    children: [
+                      home(),
+                      BookingPage(
+                        api: widget.api,
+                        store: widget.store,
+                        kk: widget.kk,
+                        onBooked: widget.refresh,
+                        onExpired: widget.onExpired,
+                      ),
+                      MembershipPage(
+                        api: widget.api,
+                        member: member,
+                        name: user['name'] ?? '',
+                        kk: widget.kk,
+                        onExpired: widget.onExpired,
+                      ),
+                      BonusPage(
+                        api: widget.api,
+                        balance: widget.me['bonusBalance'] ?? 0,
+                        kk: widget.kk,
+                        onExpired: widget.onExpired,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            if (err != null)
+              Material(
+                color: cream,
+                child: ListTile(
+                  dense: true,
+                  title: Text(err!, style: const TextStyle(color: Colors.red)),
+                  trailing: IconButton(
+                    onPressed: () => setState(() => err = null),
+                    icon: const Icon(Icons.close),
+                  ),
+                ),
+              ),
+            if (loading)
+              const LinearProgressIndicator(color: lime, backgroundColor: ink),
+            SafeArea(
+              top: false,
+              child: Row(
+                children: List.generate(
+                  4,
+                  (i) => Expanded(
+                    child: InkWell(
+                      onTap: () => setState(() => index = i),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              [
+                                Icons.home_outlined,
+                                Icons.calendar_today_outlined,
+                                Icons.credit_card,
+                                Icons.card_giftcard,
+                              ][i],
+                              color: i == index ? lime : Colors.white,
+                              size: 25,
+                            ),
+                            const SizedBox(height: 5),
+                            Text(
+                              [
+                                t('Главная', 'Басты'),
+                                t('Бронь', 'Бронь'),
+                                t('Карта', 'Карта'),
+                                t('Бонусы', 'Бонус'),
+                              ][i],
+                              style: TextStyle(
+                                color: i == index ? lime : Colors.white,
+                                fontWeight: FontWeight.w600,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget home() => RefreshIndicator(
+    onRefresh: () => action(widget.refresh),
+    child: ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(13, 0, 13, 18),
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(20),
+          child: AspectRatio(
+            aspectRatio: 1.56,
+            child: Image.asset('assets/court.png', fit: BoxFit.cover),
+          ),
+        ),
+        const SizedBox(height: 14),
+        FilledButton(
+          onPressed: () => setState(() => index = 1),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Expanded(
+                child: Text(
+                  t('Забронировать корт', 'Кортты брондау'),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 19,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              const Icon(Icons.chevron_right),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        SoftTile(
+          icon: Icons.event_outlined,
+          title: t('Ближайшая игра', 'Келесі ойын'),
+          sub: next == null
+              ? t('Нет предстоящих игр', 'Алдағы ойын жоқ')
+              : '${dmy(next!['starts_at'])} · ${hm(next!['starts_at'])}\n${next!['court_name']}',
+          onTap: () => setState(() => index = 1),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: SoftTile(
+                icon: Icons.confirmation_number_outlined,
+                title: t('Абонемент', 'Абонемент'),
+                sub: member == null
+                    ? t('Не активен', 'Белсенді емес')
+                    : member!['remaining'] == null
+                    ? t('Безлимит', 'Шектеусіз')
+                    : '${member!['remaining']} / ${member!['allowance']}',
+                onTap: () => setState(() => index = 2),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: SoftTile(
+                icon: Icons.card_giftcard,
+                title: t('Бонусы', 'Бонус'),
+                sub: '${widget.me['bonusBalance'] ?? 0}',
+                onTap: () => setState(() => index = 3),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 18),
+        if ((widget.me['club']?['address'] ?? '').toString().isNotEmpty)
+          Text(
+            '${widget.me['club']['address']}  ·  ${widget.me['club']['contact']}',
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.black54),
+          ),
+      ],
+    ),
+  );
+  Future<void> profile() async {
+    final controller = TextEditingController(text: user['name'] ?? '');
+    bool lang = widget.kk;
+    await showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: cream,
+      builder: (c) => StatefulBuilder(
+        builder: (c, ss) => SafeArea(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              24,
+              22,
+              24,
+              MediaQuery.of(c).viewInsets.bottom + 24,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    t('Профиль', 'Профиль'),
+                    style: const TextStyle(
+                      fontSize: 25,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(user['phone'] ?? ''),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: controller,
+                    decoration: InputDecoration(labelText: t('Имя', 'Аты')),
+                  ),
+                  SwitchListTile(
+                    title: Text(lang ? 'Қазақша' : 'Русский'),
+                    value: lang,
+                    onChanged: (v) => ss(() => lang = v),
+                  ),
+                  FilledButton(
+                    onPressed: () async {
+                      try {
+                        await widget.api.post('me/profile', {
+                          'name': controller.text,
+                          'language': lang ? 'kk' : 'ru',
+                        });
+                        widget.changeLanguage(lang);
+                        await widget.refresh();
+                        if (c.mounted) Navigator.pop(c);
+                      } catch (e) {
+                        if (c.mounted) {
+                          ScaffoldMessenger.of(c).showSnackBar(
+                            SnackBar(
+                              content: Text(readableError(e, widget.kk)),
+                            ),
+                          );
+                        }
+                      }
+                    },
+                    child: Text(t('Сохранить', 'Сақтау')),
+                  ),
+                  TextButton(
+                    onPressed: () => showDialog(
+                      context: c,
+                      builder: (d) => AlertDialog(
+                        title: Text(
+                          t('Условия и данные', 'Шарттар мен деректер'),
+                        ),
+                        content: Text(
+                          t(
+                            'Телефон используется для входа; данные брони, посещений и бонусов — для обслуживания клуба. Оплата производится в клубе. Обратитесь на ресепшен по вопросам данных.',
+                            'Телефон кіру үшін, брондау және бонус деректері клуб қызметі үшін қолданылады. Төлем клубта. Деректер бойынша ресепшенге хабарласыңыз.',
+                          ),
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(d),
+                            child: const Text('OK'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    child: Text(t('Условия и политика', 'Шарттар мен саясат')),
+                  ),
+                  TextButton(
+                    onPressed: () async {
+                      final ok = await showDialog<bool>(
+                        context: c,
+                        builder: (d) => AlertDialog(
+                          title: Text(
+                            t(
+                              'Запросить удаление аккаунта?',
+                              'Аккаунтты жоюды сұрау?',
+                            ),
+                          ),
+                          content: Text(
+                            t(
+                              'Запрос отправится клубу. Вы выйдете из приложения.',
+                              'Сұраныс клубқа жіберіледі. Қосымшадан шығасыз.',
+                            ),
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(d, false),
+                              child: Text(t('Нет', 'Жоқ')),
+                            ),
+                            TextButton(
+                              onPressed: () => Navigator.pop(d, true),
+                              child: Text(t('Да', 'Иә')),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (ok == true) {
+                        try {
+                          await widget.api.post('me/delete', {});
+                          if (c.mounted) Navigator.pop(c);
+                          await widget.onExpired();
+                        } catch (e) {
+                          if (c.mounted) {
+                            ScaffoldMessenger.of(c).showSnackBar(
+                              SnackBar(
+                                content: Text(readableError(e, widget.kk)),
+                              ),
+                            );
+                          }
+                        }
+                      }
+                    },
+                    child: Text(
+                      t('Запросить удаление аккаунта', 'Аккаунтты жоюды сұрау'),
+                      style: const TextStyle(color: Colors.red),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () async {
+                      Navigator.pop(c);
+                      await widget.logout();
+                    },
+                    child: Text(t('Выйти', 'Шығу')),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    controller.dispose();
+  }
+
+  Future<void> inbox() => action(() async {
+    final items = List<dynamic>.from(await widget.api.get('me/inbox'));
+    if (!mounted) return;
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: cream,
+      builder: (c) => SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(24),
+          children: [
+            Text(
+              t('Уведомления', 'Хабарландыру'),
+              style: const TextStyle(fontSize: 25, fontWeight: FontWeight.w800),
+            ),
+            if (items.isEmpty)
+              Text(t('Пока нет уведомлений', 'Хабарландыру жоқ')),
+            for (final item in items)
+              ListTile(
+                leading: const Icon(Icons.notifications_none),
+                title: Text(
+                  {
+                        'booking_confirmed': t(
+                          'Бронь подтверждена',
+                          'Бронь расталды',
+                        ),
+                        'booking_cancelled': t(
+                          'Бронь отменена',
+                          'Бронь жойылды',
+                        ),
+                        'bonus_earned': t('Начислены бонусы', 'Бонус берілді'),
+                      }[item['kind']] ??
+                      t('Новое событие', 'Жаңа оқиға'),
+                ),
+                subtitle: Text(dmy(item['created_at'])),
+              ),
+          ],
+        ),
+      ),
+    );
+    await widget.api.post('me/inbox/read', {});
+  });
+}
+
+class SoftTile extends StatelessWidget {
+  final IconData icon;
+  final String title, sub;
+  final VoidCallback? onTap;
+  const SoftTile({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.sub,
+    this.onTap,
+  });
+  @override
+  Widget build(BuildContext c) => InkWell(
+    onTap: onTap,
+    borderRadius: BorderRadius.circular(17),
+    child: Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 15),
+      decoration: BoxDecoration(
+        color: tile,
+        borderRadius: BorderRadius.circular(17),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, size: 28, color: ink),
+          const SizedBox(width: 11),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                Text(sub, style: const TextStyle(fontSize: 14)),
+              ],
+            ),
+          ),
+          if (onTap != null) const Icon(Icons.chevron_right, size: 18),
+        ],
+      ),
+    ),
+  );
+}
+
+class BookingPage extends StatefulWidget {
+  final ClubApi api;
+  final SessionStore store;
+  final bool kk;
+  final Future<void> Function() onBooked, onExpired;
+  const BookingPage({
+    super.key,
+    required this.api,
+    required this.store,
+    required this.kk,
+    required this.onBooked,
+    required this.onExpired,
+  });
+  @override
+  State<BookingPage> createState() => _BookingPageState();
+}
+
+class _BookingPageState extends State<BookingPage> {
+  DateTime day = DateTime.now().toUtc().add(const Duration(hours: 5));
+  List<dynamic> slots = [], bookings = [];
+  Json? selected, pending;
+  bool busy = false, submitting = false;
+  String? error;
+  String? court;
+  int generation = 0;
+  String t(String a, String b) => widget.kk ? b : a;
+  @override
+  void initState() {
+    super.initState();
+    unawaited(restore());
+  }
+
+  Future<void> restore() async {
+    final p = await widget.store.read('pending_booking');
+    if (p != null) {
+      try {
+        pending = Map<String, dynamic>.from(jsonDecode(p));
+      } catch (_) {
+        await widget.store.write('pending_booking', null);
+      }
+    }
+    if (mounted) await load();
+  }
+
+  Future<void> load() async {
+    final g = ++generation;
+    setState(() => busy = true);
+    try {
+      final result = await widget.api.get('slots?date=${ymd(day)}');
+      final own = await widget.api.get('bookings');
+      if (!mounted || g != generation) return;
+      setState(() {
+        slots = List<dynamic>.from(result);
+        bookings = List<dynamic>.from(own);
+        error = null;
+        if (selected != null &&
+            !slots.any(
+              (s) =>
+                  s['court_id'] == selected!['court_id'] &&
+                  s['starts_at'] == selected!['starts_at'],
+            )) {
+          selected = null;
+        }
+      });
+      if (pending != null &&
+          bookings.any((b) => b['request_key'] == pending!['requestKey'])) {
+        await widget.store.write('pending_booking', null);
+        if (mounted) setState(() => pending = null);
+      }
+    } catch (e) {
+      if (e is ApiError && e.status == 401) {
+        await widget.onExpired();
+      } else if (mounted && g == generation) {
+        setState(() => error = readableError(e, widget.kk));
+      }
+    } finally {
+      if (mounted && g == generation) setState(() => busy = false);
+    }
+  }
+
+  Future<void> submit() async {
+    if (submitting || (selected == null && pending == null)) return;
+    setState(() {
+      submitting = true;
+      error = null;
+    });
+    try {
+      pending ??= {
+        'courtId': selected!['court_id'],
+        'startsAt': selected!['starts_at'],
+        'priceKzt': selected!['price_kzt'],
+        'requestKey': const Uuid().v4(),
+      };
+      await widget.store.write('pending_booking', jsonEncode(pending));
+      await widget.api.post('bookings', pending!);
+      await widget.store.write('pending_booking', null);
+      if (mounted) {
+        setState(() {
+          selected = null;
+          pending = null;
+        });
+      }
+      await load();
+      await widget.onBooked();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(t('Бронь подтверждена', 'Бронь расталды'))),
+        );
+      }
+    } catch (e) {
+      if (e is ApiError && e.status == 401) {
+        await widget.onExpired();
+      } else {
+        if (e is ApiError && (e.status == 400 || e.status == 409)) {
+          await widget.store.write('pending_booking', null);
+          if (mounted) setState(() => pending = null);
+          await load();
+        }
+        if (mounted) setState(() => error = readableError(e, widget.kk));
+      }
+    } finally {
+      if (mounted) setState(() => submitting = false);
+    }
+  }
+
+  Future<void> cancel(String id) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text(t('Отменить бронь?', 'Броньды жою?')),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: Text(t('Нет', 'Жоқ')),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: Text(t('Да', 'Иә')),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await widget.api.post('bookings/$id/cancel', {});
+      await load();
+      await widget.onBooked();
+    } catch (e) {
+      if (e is ApiError && e.status == 401) {
+        await widget.onExpired();
+      } else if (mounted)
+        setState(() => error = readableError(e, widget.kk));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = slots.map((s) => s['court_id'] as String).toSet();
+    final courts = c
+        .map((id) => slots.firstWhere((s) => s['court_id'] == id))
+        .toList();
+    final now = DateTime.now().toUtc().add(const Duration(hours: 5));
+    final names = widget.kk
+        ? ['Дс', 'Сс', 'Ср', 'Бс', 'Жм', 'Сб', 'Жс']
+        : ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+    return Column(
+      children: [
+        Expanded(
+          child: RefreshIndicator(
+            onRefresh: load,
+            child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(18, 26, 18, 14),
+              children: [
+                SizedBox(
+                  height: 76,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: 31,
+                    separatorBuilder: (_, _) => const SizedBox(width: 8),
+                    itemBuilder: (ctx, i) {
+                      final d = now.add(Duration(days: i)),
+                          active = ymd(day) == ymd(d);
+                      return SizedBox(
+                        width: 95,
+                        child: InkWell(
+                          onTap: submitting || pending != null
+                              ? null
+                              : () {
+                                  setState(() {
+                                    day = d;
+                                    selected = null;
+                                    court = null;
+                                  });
+                                  unawaited(load());
+                                },
+                          borderRadius: BorderRadius.circular(15),
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: active ? lime : tile,
+                              borderRadius: BorderRadius.circular(15),
+                            ),
+                            alignment: Alignment.center,
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Text(
+                                  names[d.weekday - 1],
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                Text(
+                                  '${d.day}',
+                                  style: const TextStyle(
+                                    fontSize: 28,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Container(
+                  decoration: BoxDecoration(
+                    color: tile,
+                    borderRadius: BorderRadius.circular(15),
+                  ),
+                  child: SwitchListTile(
+                    value: court == null,
+                    onChanged: pending != null
+                        ? null
+                        : (v) => setState(
+                            () => court = v || courts.isEmpty
+                                ? null
+                                : courts.first['court_id'],
+                          ),
+                    title: Text(
+                      t('Все корты', 'Барлық корттар'),
+                      style: const TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                    activeThumbColor: lime,
+                  ),
+                ),
+                if (court != null)
+                  DropdownButtonFormField<String>(
+                    initialValue: c.contains(court) ? court : null,
+                    items: [
+                      for (final s in courts)
+                        DropdownMenuItem(
+                          value: s['court_id'],
+                          child: Text(s['name']),
+                        ),
+                    ],
+                    onChanged: pending != null
+                        ? null
+                        : (v) => setState(() => court = v),
+                    decoration: InputDecoration(labelText: t('Корт', 'Корт')),
+                  ),
+                const SizedBox(height: 10),
+                const Divider(),
+                if (busy) const LinearProgressIndicator(color: lime),
+                if (error != null)
+                  Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Text(
+                      error!,
+                      style: const TextStyle(color: Colors.red),
+                    ),
+                  ),
+                if (!busy && slots.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Text(
+                      t(
+                        'На выбранную дату нет свободного времени.',
+                        'Таңдалған күні бос уақыт жоқ.',
+                      ),
+                    ),
+                  ),
+                for (final courtRow in courts.where(
+                  (s) => court == null || s['court_id'] == court,
+                )) ...[
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 9),
+                    child: Text(
+                      '${courtRow['name']} · ${courtRow['type']}',
+                      style: const TextStyle(
+                        fontSize: 19,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  LayoutBuilder(
+                    builder: (ctx, box) {
+                      final filtered = slots
+                          .where((s) => s['court_id'] == courtRow['court_id'])
+                          .toList();
+                      return Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: filtered.map((s) {
+                          final active =
+                              selected?['court_id'] == s['court_id'] &&
+                              selected?['starts_at'] == s['starts_at'];
+                          return SizedBox(
+                            width: (box.maxWidth - 8) / 2,
+                            child: InkWell(
+                              onTap: submitting || pending != null
+                                  ? null
+                                  : () => setState(
+                                      () => selected =
+                                          Map<String, dynamic>.from(s),
+                                    ),
+                              borderRadius: BorderRadius.circular(14),
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color: active ? lime : tile,
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 13,
+                                ),
+                                child: Column(
+                                  children: [
+                                    Text(
+                                      hm(s['starts_at']),
+                                      style: const TextStyle(
+                                        fontSize: 23,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                    Text(
+                                      money(s['price_kzt']),
+                                      style: const TextStyle(fontSize: 13),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        }).toList(),
+                      );
+                    },
+                  ),
+                ],
+                const SizedBox(height: 24),
+                Text(
+                  t('Мои записи', 'Жазбаларым'),
+                  style: const TextStyle(
+                    fontSize: 21,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                if (bookings.isEmpty)
+                  Text(t('Пока нет записей', 'Жазбалар жоқ')),
+                for (final b in bookings.take(20))
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: tile,
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      padding: const EdgeInsets.all(13),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${b['court_name']} · ${dmy(b['starts_at'])} ${hm(b['starts_at'])}',
+                            style: const TextStyle(fontWeight: FontWeight.w800),
+                          ),
+                          Text(
+                            '${{'confirmed': t('Подтверждена', 'Расталды'), 'visited': t('Посещена', 'Қатысты'), 'cancelled': t('Отменена', 'Жойылды'), 'no_show': t('Неявка', 'Келмеді')}[b['status']] ?? b['status']} · ${money(b['price_kzt'])}',
+                          ),
+                          if (b['status'] == 'confirmed')
+                            TextButton(
+                              onPressed: () => cancel(b['id']),
+                              child: Text(t('Отменить', 'Бас тарту')),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (pending != null)
+                Text(
+                  t(
+                    'Запрос уже отправлялся. Повтор безопасен.',
+                    'Сұраныс жіберілген. Қайталау қауіпсіз.',
+                  ),
+                  style: const TextStyle(fontSize: 12, color: Colors.black54),
+                ),
+              if (selected != null)
+                Text(
+                  '${t('Итого', 'Барлығы')}: ${money(selected!['price_kzt'])}',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 18,
+                  ),
+                ),
+              FilledButton(
+                onPressed: submitting || selected == null && pending == null
+                    ? null
+                    : submit,
+                child: Text(
+                  submitting
+                      ? t('Подтверждаем…', 'Расталуда…')
+                      : pending != null
+                      ? t(
+                          'Проверить / повторить бронь',
+                          'Броньды тексеру / қайталау',
+                        )
+                      : t('Подтвердить бронь', 'Броньды растау'),
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 18,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class MembershipPage extends StatefulWidget {
+  final ClubApi api;
+  final Json? member;
+  final String name;
+  final bool kk;
+  final Future<void> Function() onExpired;
+  const MembershipPage({
+    super.key,
+    required this.api,
+    required this.member,
+    required this.name,
+    required this.kk,
+    required this.onExpired,
+  });
+  @override
+  State<MembershipPage> createState() => _MembershipPageState();
+}
+
+class _MembershipPageState extends State<MembershipPage> {
+  String? code, error;
+  DateTime? expiry;
+  Timer? timer;
+  bool busy = false;
+  String t(String a, String b) => widget.kk ? b : a;
+  Future<void> qr() async {
+    if (busy) return;
+    setState(() => busy = true);
+    try {
+      final r = await widget.api.post('me/qr', {});
+      if (!mounted) return;
+      timer?.cancel();
+      setState(() {
+        code = r['qr'];
+        expiry = DateTime.parse(r['expiresAt']);
+        error = null;
+      });
+      timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+        if (!mounted) return;
+        if (expiry!.isBefore(DateTime.now())) {
+          timer.cancel();
+          setState(() => code = null);
+        } else {
+          setState(() {});
+        }
+      });
+    } catch (e) {
+      if (e is ApiError && e.status == 401) {
+        await widget.onExpired();
+      } else if (mounted)
+        setState(() => error = readableError(e, widget.kk));
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final m = widget.member;
+    final active = m?['active'] == true;
+    final remaining = m?['remaining'];
+    return ListView(
+      padding: const EdgeInsets.all(14),
+      children: [
+        Container(
+          padding: const EdgeInsets.all(20),
+          height: 350,
+          decoration: BoxDecoration(
+            color: ink,
+            borderRadius: BorderRadius.circular(22),
+          ),
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: Align(
+                  alignment: Alignment.bottomLeft,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: Image.asset(
+                      'assets/club_card.png',
+                      width: 195,
+                      fit: BoxFit.cover,
+                    ),
+                  ),
+                ),
+              ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'PADEL SAI',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 30,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: -1,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    widget.name,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 22,
+                    ),
+                  ),
+                  const SizedBox(height: 9),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: active ? lime : tile,
+                      borderRadius: BorderRadius.circular(24),
+                    ),
+                    child: Text(
+                      active
+                          ? t('Активен', 'Белсенді')
+                          : t('Не активен', 'Белсенді емес'),
+                      style: const TextStyle(
+                        color: ink,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  const Spacer(),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: Column(
+                      children: [
+                        if (code != null)
+                          Container(
+                            color: Colors.white,
+                            padding: const EdgeInsets.all(5),
+                            child: QrImageView(
+                              data: code!,
+                              size: 118,
+                              backgroundColor: Colors.white,
+                            ),
+                          )
+                        else
+                          SizedBox(
+                            width: 130,
+                            child: FilledButton(
+                              onPressed: busy ? null : qr,
+                              child: Text(t('Получить QR', 'QR алу')),
+                            ),
+                          ),
+                        const SizedBox(height: 7),
+                        Text(
+                          code == null
+                              ? t('Для входа', 'Кіру үшін')
+                              : t(
+                                  'Покажите QR\nна входе',
+                                  'Кіргенде QR\nкөрсетіңіз',
+                                ),
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        if (code != null)
+                          Text(
+                            '${expiry!.difference(DateTime.now()).inSeconds.clamp(0, 90)} с',
+                            style: const TextStyle(color: lime),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        SoftTile(
+          icon: Icons.confirmation_number_outlined,
+          title: m == null
+              ? t('Нет абонемента', 'Абонемент жоқ')
+              : remaining == null
+              ? t('Безлимит', 'Шектеусіз')
+              : m['limit_type'] == 'minutes'
+              ? t(
+                  'Осталось $remaining из ${m['allowance']} мин',
+                  '${m['allowance']} мин ішінен $remaining қалды',
+                )
+              : t(
+                  'Осталось $remaining из ${m['allowance']} игр',
+                  '${m['allowance']} ойынның $remaining қалды',
+                ),
+          sub: m == null
+              ? t('Обратитесь на ресепшен', 'Ресепшенге хабарласыңыз')
+              : t(
+                  'Действует до ${dmy(m['valid_until'])}',
+                  '${dmy(m['valid_until'])} дейін',
+                ),
+        ),
+        if (code != null)
+          TextButton(
+            onPressed: busy ? null : qr,
+            child: Text(t('Обновить QR', 'QR жаңарту')),
+          ),
+        if (error != null)
+          Text(error!, style: const TextStyle(color: Colors.red)),
+        const SizedBox(height: 14),
+        Text(
+          t(
+            'QR проверяется сотрудником онлайн. Если телефон разрядился, назовите номер на ресепшене.',
+            'QR онлайн тексеріледі. Телефон өшсе, ресепшенде нөмірді айтыңыз.',
+          ),
+          style: const TextStyle(color: Colors.black54),
+        ),
+      ],
+    );
+  }
+}
+
+class BonusPage extends StatefulWidget {
+  final ClubApi api;
+  final int balance;
+  final bool kk;
+  final Future<void> Function() onExpired;
+  const BonusPage({
+    super.key,
+    required this.api,
+    required this.balance,
+    required this.kk,
+    required this.onExpired,
+  });
+  @override
+  State<BonusPage> createState() => _BonusPageState();
+}
+
+class _BonusPageState extends State<BonusPage> {
+  Json? data;
+  String? error;
+  String t(String a, String b) => widget.kk ? b : a;
+  @override
+  void initState() {
+    super.initState();
+    unawaited(load());
+  }
+
+  Future<void> load() async {
+    try {
+      final r = await widget.api.get('me/bonuses');
+      if (mounted) setState(() => data = Map<String, dynamic>.from(r));
+    } catch (e) {
+      if (e is ApiError && e.status == 401) {
+        await widget.onExpired();
+      } else if (mounted)
+        setState(() => error = readableError(e, widget.kk));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final list = List<dynamic>.from(data?['history'] ?? []),
+        bal = data?['balance'] ?? widget.balance;
+    return RefreshIndicator(
+      onRefresh: load,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(15),
+        children: [
+          Container(
+            height: 177,
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: ink,
+              borderRadius: BorderRadius.circular(21),
+            ),
+            child: Stack(
+              children: [
+                Positioned(
+                  right: -8,
+                  bottom: -12,
+                  top: -8,
+                  child: Image.asset('assets/net.png', fit: BoxFit.cover),
+                ),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t('Доступно', 'Қолжетімді'),
+                      style: const TextStyle(color: Colors.white, fontSize: 18),
+                    ),
+                    Text(
+                      '$bal',
+                      style: const TextStyle(
+                        color: lime,
+                        fontWeight: FontWeight.w900,
+                        fontSize: 66,
+                        height: 1.1,
+                        letterSpacing: -2,
+                      ),
+                    ),
+                    Text(
+                      t('бонусов', 'бонус'),
+                      style: const TextStyle(color: Colors.white, fontSize: 22),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 18),
+          FilledButton(
+            onPressed: () => showDialog(
+              context: context,
+              builder: (c) => AlertDialog(
+                title: Text(t('Использовать бонусы', 'Бонустарды пайдалану')),
+                content: Text(
+                  t(
+                    'Назовите номер телефона на ресепшене. Сотрудник уточнит доступное списание по правилам клуба; бонусы не являются денежным балансом.',
+                    'Ресепшенде телефон нөміріңізді айтыңыз. Қызметкер клуб ережелері бойынша бонустарды есептейді. Бонус ақша емес.',
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(c),
+                    child: const Text('OK'),
+                  ),
+                ],
+              ),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    t('Использовать бонусы', 'Бонустарды қолдану'),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                const Icon(Icons.chevron_right),
+              ],
+            ),
+          ),
+          const SizedBox(height: 28),
+          Text(
+            t('История', 'Тарих'),
+            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 24),
+          ),
+          const SizedBox(height: 12),
+          if (error != null)
+            Text(error!, style: const TextStyle(color: Colors.red)),
+          if (data == null && error == null)
+            const LinearProgressIndicator(color: lime),
+          if (data != null && list.isEmpty)
+            Text(t('Операций пока нет', 'Операциялар жоқ')),
+          for (final item in list)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: tile,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: ListTile(
+                  leading: const Icon(Icons.event_outlined),
+                  title: Text(
+                    {
+                          'earn': t('Посещение клуба', 'Клубқа бару'),
+                          'redeem': t('Бронирование', 'Брондау'),
+                          'expiry': t('Срок истёк', 'Мерзімі өтті'),
+                          'reverse': t('Возврат', 'Қайтару'),
+                          'adjust': t('Корректировка', 'Түзету'),
+                        }[item['operation']] ??
+                        t('Операция', 'Операция'),
+                  ),
+                  subtitle: Text(dmy(item['created_at'])),
+                  trailing: Text(
+                    '${item['delta'] > 0 ? '+' : ''}${item['delta']}',
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w800,
+                      color: item['delta'] > 0 ? const Color(0xff087c27) : ink,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
