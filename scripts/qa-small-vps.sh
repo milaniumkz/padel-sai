@@ -107,7 +107,7 @@ print('Six concurrent booking cancellations passed')
 PY
 docker stats --no-stream --format '{{.Name}} browser_loaded_memory={{.MemUsage}} CPU={{.CPUPerc}}' "$api" "$db"
 # cgroup v2 actual memory.current, memory.peak, OOM counters when available.
-for i in "$api" "$db"; do docker exec "$i" sh -c 'for f in memory.current memory.peak memory.events; do if [ -r /sys/fs/cgroup/$f ]; then printf "%s: " "$f"; cat /sys/fs/cgroup/$f; fi; done; if [ -r /sys/fs/cgroup/memory.events ]; then awk "/^(oom|oom_kill) / && \\$2 != 0 {exit 1}" /sys/fs/cgroup/memory.events; fi'; done
+for i in "$api" "$db"; do docker exec "$i" sh -c 'for f in memory.current memory.peak memory.events; do if [ -r /sys/fs/cgroup/$f ]; then printf "%s: " "$f"; cat /sys/fs/cgroup/$f; fi; done; if [ -r /sys/fs/cgroup/memory.events ] && grep -Eq "^(oom|oom_kill) [1-9][0-9]*$" /sys/fs/cgroup/memory.events; then exit 1; fi'; done
 wait "$browser_pid"
 test "$(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}}' "$api")" = 'false 0'
 test "$(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}}' "$db")" = 'false 0'
