@@ -1,0 +1,15 @@
+export function accountSupport(raw=process.env.ACCOUNT_SUPPORT_URL):string|null {
+ if(!raw)return null;
+ try {
+  const u=new URL(raw);
+  if(u.protocol==='https:'&&u.hostname.includes('.')&&!u.username&&!u.password)return u.href;
+  if(u.protocol==='mailto:'&&!u.search&&!u.hash&&/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(u.pathname))return u.href;
+ }catch{/* invalid config */}
+ return null;
+}
+export function releasePreflight(){
+ if(!accountSupport())throw Error('ACCOUNT_SUPPORT_URL must be a club-controlled public HTTPS or mailto contact');
+ if(process.env.OTP_PROVIDER!=='whatsapp-web')throw Error('Authorized WhatsApp provider must be configured for release');
+ if(!process.env.PUBLIC_PRIVACY_URL||!process.env.PUBLIC_PRIVACY_URL.startsWith('https://'))throw Error('PUBLIC_PRIVACY_URL is required');
+}
+if(require.main===module){try{releasePreflight();console.log('Required release configuration present; live delivery and contact verification still required.');}catch(e:any){console.error(e.message);process.exitCode=1;}}

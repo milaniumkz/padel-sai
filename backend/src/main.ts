@@ -3,11 +3,12 @@ import {Inject,Controller,Get,Post,Body,Param,Query,Headers,Req,Module,Exception
 import {NestFactory} from '@nestjs/core';import {NestExpressApplication} from '@nestjs/platform-express';import helmet from 'helmet';
 import {resolve} from 'path';
 import {AuthService} from './auth';import {WhatsAppService} from './whatsapp';import {ClubService} from './club';import {StaffService} from './staff';
-import {db} from './db';import {PushService} from './push';import {secret} from './security';
+import {db} from './db';import {PushService} from './push';import {secret} from './security';import {accountSupport} from './release';
 const clients:['client']=['client'], staff:['admin','reception']=['admin','reception'],admins:['admin']=['admin'];
 @Controller('api/v1')
 class Api{
  constructor(@Inject(AuthService) private auth:AuthService,@Inject(ClubService) private club:ClubService,@Inject(StaffService) private s:StaffService,@Inject(WhatsAppService) private wa:WhatsAppService,@Inject(PushService) private push:PushService){}
+ @Get('account/support') accountSupport(){return {url:accountSupport()};}
  @Get('health') async health(){await db.query('SELECT 1');return {ok:true};}
  @Post('auth/request') async request(@Body() b:any,@Req() req:any){return this.auth.issue(b.phone,req.ip);}
  @Post('auth/verify') async verify(@Body() b:any,@Req() req:any){return this.auth.verify(b.phone,b.code,b.challengeId,b.accept,req.ip);}

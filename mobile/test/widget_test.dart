@@ -151,7 +151,7 @@ void main() {
     expect(find.text('Бронирование'), findsOneWidget);
     await tester.tap(find.text('19:00'));
     await tester.pumpAndSettle();
-    expect(find.text('Итого: 10000 ₸'), findsOneWidget);
+    expect(find.text('Итого: 10 000 тг'), findsOneWidget);
     await tester.tap(find.text('Подтвердить бронь'));
     await tester.pumpAndSettle();
     expect(api.calls, contains('bookings'));
@@ -163,6 +163,6 @@ void main() {
     await tester.tap(find.text('Бонусы').last);
     await tester.pumpAndSettle();
     expect(find.text('Мои бонусы'), findsOneWidget);
-    expect(find.text('1250'), findsWidgets);
+    expect(find.text('1 250'), findsWidgets);
   });
 }

@@ -8,6 +8,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-vendor.cjs",
     "start": "node dist/main.js",
+    "release:preflight": "node dist/release.js",
     "dev": "tsx src/main.ts",
     "migrate": "tsx src/migrate.ts",
     "bootstrap-admin": "tsx src/bootstrap-admin.ts",

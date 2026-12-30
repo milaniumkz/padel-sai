@@ -83,3 +83,17 @@ test('bonus debit idempotency, rollback on cancellation, concurrent booking same
  assert.equal((await req('bookings/'+x[0].data.id+'/cancel',{},c.token)).status,201);
  assert.equal((await req('me/bonuses',undefined,c.token)).data.balance,1000);
 });
+test('public deletion support is independent of WhatsApp and release config fails closed',async()=>{
+ const {accountSupport,releasePreflight}=await import('../src/release');
+ const old=process.env.ACCOUNT_SUPPORT_URL;
+ try{
+ delete process.env.ACCOUNT_SUPPORT_URL;
+ assert.equal((await req('account/support')).data.url,null);
+ assert.throws(()=>releasePreflight(),/ACCOUNT_SUPPORT_URL/);
+ assert.equal(accountSupport('javascript:alert(1)'),null);
+ assert.equal(accountSupport('https://user:password@example.invalid/'),null);
+ assert.equal(accountSupport('mailto:synthetic@example.invalid'), 'mailto:synthetic@example.invalid');
+ process.env.ACCOUNT_SUPPORT_URL='https://support.example.invalid/deletion';
+ assert.equal((await req('account/support')).data.url,'https://support.example.invalid/deletion');
+ }finally{if(old===undefined) delete process.env.ACCOUNT_SUPPORT_URL;else process.env.ACCOUNT_SUPPORT_URL=old;}
+});

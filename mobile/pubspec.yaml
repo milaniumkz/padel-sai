@@ -67,6 +67,7 @@ flutter:
   assets:
     - assets/court.png
     - assets/club_card.png
+    - assets/club_card_wide.png
     - assets/net.png
 
   # To add assets to your application, add an assets section, like this:

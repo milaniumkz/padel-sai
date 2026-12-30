@@ -14,7 +14,11 @@ const ink = Color(0xff111923),
     blue = Color(0xff346ddb);
 void main() =>
     runApp(PadelApp(api: HttpClubApi(), store: SecureSessionStore()));
-String money(dynamic v) => '${v ?? 0} ₸';
+String grouped(dynamic v) => (v ?? 0).toString().replaceAllMapped(
+  RegExp(r'(\d)(?=(\d{3})+$)'),
+  (match) => '${match[1]} ',
+);
+String money(dynamic v) => '${grouped(v)} тг';
 DateTime clubTime(String input) =>
     DateTime.parse(input).toUtc().add(const Duration(hours: 5));
 String two(int n) => n.toString().padLeft(2, '0');
@@ -787,7 +791,15 @@ class _ClubState extends State<ClubShell> {
                     ? t('Не активен', 'Белсенді емес')
                     : member!['remaining'] == null
                     ? t('Безлимит', 'Шектеусіз')
-                    : '${member!['remaining']} / ${member!['allowance']}',
+                    : member!['limit_type'] == 'minutes'
+                    ? t(
+                        '${member!['remaining']} из ${member!['allowance']} мин',
+                        '${member!['remaining']} / ${member!['allowance']} мин',
+                      )
+                    : t(
+                        '${member!['remaining']} из ${member!['allowance']} игр',
+                        '${member!['remaining']} / ${member!['allowance']} ойын',
+                      ),
                 onTap: () => selectTab(2),
               ),
             ),
@@ -796,7 +808,7 @@ class _ClubState extends State<ClubShell> {
               child: SoftTile(
                 icon: Icons.card_giftcard,
                 title: t('Бонусы', 'Бонус'),
-                sub: '${widget.me['bonusBalance'] ?? 0}',
+                sub: grouped(widget.me['bonusBalance']),
                 onTap: () => selectTab(3),
               ),
             ),
@@ -1578,16 +1590,29 @@ class _MembershipPageState extends State<MembershipPage> {
             borderRadius: BorderRadius.circular(22),
           ),
           child: Stack(
+            clipBehavior: Clip.none,
             children: [
-              Positioned.fill(
-                child: Align(
-                  alignment: Alignment.bottomLeft,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(12),
+              Positioned(
+                bottom: -20,
+                left: -20,
+                right: -20,
+                height: 165,
+                child: ClipRRect(
+                  borderRadius: const BorderRadius.vertical(
+                    bottom: Radius.circular(22),
+                  ),
+                  child: ShaderMask(
+                    shaderCallback: (bounds) => const LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Colors.transparent, Colors.white, Colors.white],
+                      stops: [0, .38, 1],
+                    ).createShader(bounds),
+                    blendMode: BlendMode.dstIn,
                     child: Image.asset(
-                      'assets/club_card.png',
-                      width: 175,
+                      'assets/club_card_wide.png',
                       fit: BoxFit.cover,
+                      alignment: Alignment.bottomLeft,
                     ),
                   ),
                 ),
@@ -1800,12 +1825,32 @@ class _BonusPageState extends State<BonusPage> {
               borderRadius: BorderRadius.circular(21),
             ),
             child: Stack(
+              clipBehavior: Clip.none,
               children: [
                 Positioned(
-                  right: -8,
-                  bottom: -12,
-                  top: -8,
-                  child: Image.asset('assets/net.png', fit: BoxFit.cover),
+                  right: -20,
+                  bottom: -20,
+                  top: -20,
+                  width: 210,
+                  child: ClipRRect(
+                    borderRadius: const BorderRadius.horizontal(
+                      right: Radius.circular(21),
+                    ),
+                    child: ShaderMask(
+                      shaderCallback: (bounds) => const LinearGradient(
+                        begin: Alignment.centerLeft,
+                        end: Alignment.centerRight,
+                        colors: [Colors.transparent, Colors.white],
+                        stops: [0, .66],
+                      ).createShader(bounds),
+                      blendMode: BlendMode.dstIn,
+                      child: Image.asset(
+                        'assets/net.png',
+                        fit: BoxFit.cover,
+                        alignment: Alignment.centerRight,
+                      ),
+                    ),
+                  ),
                 ),
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -1815,7 +1860,7 @@ class _BonusPageState extends State<BonusPage> {
                       style: const TextStyle(color: Colors.white, fontSize: 18),
                     ),
                     Text(
-                      '$bal',
+                      grouped(bal),
                       style: const TextStyle(
                         color: lime,
                         fontWeight: FontWeight.w900,
@@ -1901,7 +1946,7 @@ class _BonusPageState extends State<BonusPage> {
                   ),
                   subtitle: Text(dmy(item['created_at'])),
                   trailing: Text(
-                    '${item['delta'] > 0 ? '+' : ''}${item['delta']}',
+                    '${item['delta'] > 0 ? '+' : ''}${grouped(item['delta'])}',
                     style: TextStyle(
                       fontSize: 20,
                       fontWeight: FontWeight.w800,
