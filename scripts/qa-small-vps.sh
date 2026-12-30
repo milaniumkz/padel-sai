@@ -52,7 +52,7 @@ WITH clients_new AS (
  RETURNING id,phone
 )
 INSERT INTO sessions(token_hash,client_id,expires_at)
-SELECT encode(sha256(convert_to('synthetic-qa-client-'||right(phone,1),'UTF8')),'hex'),id,now()+interval '1 hour' FROM clients_new;
+SELECT encode(sha256(convert_to(repeat('a',42)||right(phone,1),'UTF8')),'hex'),id,now()+interval '1 hour' FROM clients_new;
 SQL
 # Start exactly one Chromium synthetic profile in the API cgroup. Load no public
 # URLs and no real account. Simultaneously exercise API health+DB connection.
@@ -82,7 +82,7 @@ day=(datetime.datetime.now(datetime.timezone.utc).date()+datetime.timedelta(days
 def req(route, client, body=None):
  t=time.monotonic()
  data=None if body is None else json.dumps(body).encode()
- request=urllib.request.Request(base+route,data=data,headers={'Authorization':'Bearer synthetic-qa-client-'+str(client),'Content-Type':'application/json'})
+ request=urllib.request.Request(base+route,data=data,headers={'Authorization':'Bearer '+'a'*42+str(client),'Content-Type':'application/json'})
  with urllib.request.urlopen(request,timeout=10) as r:
   assert r.status in [200,201]
   return json.load(r),(time.monotonic()-t)*1000
@@ -107,7 +107,7 @@ print('Six concurrent booking cancellations passed')
 PY
 docker stats --no-stream --format '{{.Name}} browser_loaded_memory={{.MemUsage}} CPU={{.CPUPerc}}' "$api" "$db"
 # cgroup v2 actual memory.current, memory.peak, OOM counters when available.
-for i in "$api" "$db"; do docker exec "$i" sh -c 'for f in memory.current memory.peak memory.events; do if [ -r /sys/fs/cgroup/$f ]; then printf "%s: " "$f"; cat /sys/fs/cgroup/$f; fi; done'; done
+for i in "$api" "$db"; do docker exec "$i" sh -c 'for f in memory.current memory.peak memory.events; do if [ -r /sys/fs/cgroup/$f ]; then printf "%s: " "$f"; cat /sys/fs/cgroup/$f; fi; done; if [ -r /sys/fs/cgroup/memory.events ]; then awk "/^(oom|oom_kill) / && \\$2 != 0 {exit 1}" /sys/fs/cgroup/memory.events; fi'; done
 wait "$browser_pid"
 test "$(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}}' "$api")" = 'false 0'
 test "$(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}}' "$db")" = 'false 0'
