@@ -113,17 +113,22 @@ void main() {
   testWidgets('WhatsApp login follows phone, consent, code, then club', (
     tester,
   ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
     final api = FakeApi();
     await tester.pumpWidget(PadelApp(api: api, store: MemoryStore({})));
     await tester.pumpAndSettle();
     expect(find.text('Получить код в WhatsApp'), findsOneWidget);
     await tester.enterText(find.byType(TextField), '+77000000000');
+    await tester.ensureVisible(find.byType(CheckboxListTile));
     await tester.tap(find.byType(CheckboxListTile));
     await tester.pump();
+    await tester.ensureVisible(find.text('Получить код в WhatsApp'));
     await tester.tap(find.text('Получить код в WhatsApp'));
     await tester.pumpAndSettle();
     expect(find.text('Код из WhatsApp'), findsOneWidget);
     await tester.enterText(find.byType(TextField), '123456');
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Войти'));
     await tester.tap(find.widgetWithText(FilledButton, 'Войти'));
     await tester.pumpAndSettle();
     expect(find.text('Привет, Алексей!'), findsOneWidget);
@@ -150,6 +155,8 @@ void main() {
     await tester.tap(find.text('Подтвердить бронь'));
     await tester.pumpAndSettle();
     expect(api.calls, contains('bookings'));
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Карта'));
     await tester.pumpAndSettle();
     expect(find.text('Мой абонемент'), findsOneWidget);

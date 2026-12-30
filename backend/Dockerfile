@@ -7,6 +7,7 @@ COPY tsconfig.json ./
 COPY src src
 COPY scripts scripts
 COPY public public
+COPY account account
 RUN npm run build
 FROM node:22-bookworm-slim
 ENV NODE_ENV=production PUPPETEER_SKIP_DOWNLOAD=true
@@ -15,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends chromium ca-cer
 COPY --from=build /app/node_modules node_modules
 COPY --from=build /app/dist dist
 COPY --from=build /app/public public
+COPY --from=build /app/account account
 COPY migrations migrations
 RUN chown -R node:node /app
 USER node

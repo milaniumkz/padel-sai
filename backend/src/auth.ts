@@ -38,6 +38,7 @@ export class AuthService{
       await q.query('UPDATE otp_challenges SET consumed_at=now() WHERE id=$1',[ch.id]);
       const u=await one(q,'INSERT INTO clients(phone,consents_at) VALUES($1,now()) ON CONFLICT(phone) DO UPDATE SET consents_at=now() WHERE clients.deleted_at IS NULL RETURNING id,phone,name,language',[n]);
       if(!u)return null;
+      // A pending deletion remains pending until club review; OTP proves possession for repeat request.
       const access=token();await q.query("INSERT INTO sessions(token_hash,client_id,expires_at) VALUES($1,$2,now()+interval '90 days')",[sha(access),u.id]);
       return {token:access,user:u};
    });
@@ -60,5 +61,5 @@ export class AuthService{
    if(!roles.includes(a.role))throw new ForbiddenException();
    return a;
  }
- async revoke(header:string|undefined){if(header?.startsWith('Bearer '))await db.query('UPDATE sessions SET revoked_at=now() WHERE token_hash=$1',[sha(header.slice(7))]);return {ok:true};}
+ async revoke(header:string|undefined){if(header?.startsWith('Bearer ')){const hash=sha(header.slice(7));await tx(async q=>{await q.query('UPDATE sessions SET revoked_at=now() WHERE token_hash=$1',[hash]);await q.query('UPDATE push_devices SET active=false WHERE session_hash=$1',[hash]);});}return {ok:true};}
 }

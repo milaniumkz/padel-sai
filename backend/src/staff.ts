@@ -20,5 +20,20 @@ export class StaffService{
  if(await one(q,'SELECT id FROM memberships WHERE client_id=$1 AND revoked_at IS NULL AND valid_until>now() AND (remaining IS NULL OR remaining>0)',[client]))throw new ConflictException('ACTIVE_MEMBERSHIP_EXISTS');
  const r=await one(q,"INSERT INTO memberships(client_id,plan_id,plan_name,valid_from,valid_until,limit_type,allowance,remaining) VALUES($1,$2,$3,now(),now()+make_interval(days=>$4),$5,$6,$6) RETURNING *",[client,plan,p.name,p.days,p.limit_type,p.allowance]);await audit(q,a,'membership_activate','membership',r!.id);return r;});}
  async settings(a:Actor,b:any){return tx(async q=>{const r=await one(q,'UPDATE club_settings SET cancellation_minutes=$1,checkin_early_minutes=$2,membership_cooldown_minutes=$3,bonus_rate_bps=$4,bonus_redeem_max_bps=$5,bonus_validity_days=$6,address=$7,contact=$8,configured=true RETURNING *',[int(b.cancellationMinutes,0,10080),int(b.checkinEarlyMinutes,0,240),int(b.membershipCooldownMinutes,1,1440),int(b.bonusRateBps,0,10000),int(b.bonusRedeemMaxBps,0,10000),int(b.bonusValidityDays,1,3650),string(b.address,200),string(b.contact,100)]);await audit(q,a,'settings','club',null);return r;});}
+ async deletionRequests(){return (await db.query('SELECT r.client_id,r.requested_at,c.name,c.phone FROM account_deletion_requests r JOIN clients c ON c.id=r.client_id WHERE r.processed_at IS NULL ORDER BY r.requested_at LIMIT 100')).rows;}
+ async completeDeletion(a:Actor,id0:unknown){const id=uuid(id0);return tx(async q=>{
+ const c=await one(q,'SELECT phone,deleted_at FROM clients WHERE id=$1 FOR UPDATE',[id]);if(!c)throw new NotFoundException();
+ const request=await one(q,'SELECT * FROM account_deletion_requests WHERE client_id=$1 FOR UPDATE',[id]);if(!request)throw new NotFoundException();
+ if(request.processed_at)return {ok:true};
+ if(await one(q,"SELECT 1 FROM appointments WHERE client_id=$1 AND status='confirmed' AND ends_at>now() LIMIT 1",[id]))throw new ConflictException('OPEN_BOOKING_REQUIRES_REVIEW');
+ if(await one(q,"SELECT 1 FROM memberships WHERE client_id=$1 AND valid_until>now() AND revoked_at IS NULL AND (remaining IS NULL OR remaining>0) LIMIT 1",[id]))throw new ConflictException('ACTIVE_MEMBERSHIP_REQUIRES_REVIEW');
+ if(await one(q,"SELECT 1 FROM bonus_lots WHERE client_id=$1 AND remaining>0 AND expires_at>now() LIMIT 1",[id]))throw new ConflictException('BONUS_BALANCE_REQUIRES_REVIEW');
+ await q.query('DELETE FROM push_delivery WHERE device_id IN (SELECT id FROM push_devices WHERE client_id=$1)',[id]);await q.query('DELETE FROM push_devices WHERE client_id=$1',[id]);
+ await q.query('UPDATE sessions SET revoked_at=now() WHERE client_id=$1',[id]);
+ await q.query('DELETE FROM otp_challenges WHERE phone=$1',[c.phone]);
+ await q.query('UPDATE access_tokens SET used_at=coalesce(used_at,now()) WHERE client_id=$1',[id]);
+ await q.query('UPDATE clients SET phone=NULL,name=NULL,consents_at=NULL,deleted_at=now() WHERE id=$1',[id]);
+ await q.query('UPDATE account_deletion_requests SET processed_at=now() WHERE client_id=$1',[id]);await audit(q,a,'account_anonymize','client',id);return {ok:true};
+ });}
  async audit(){return (await db.query('SELECT a.id,a.action,a.entity_type,a.entity_id,a.detail,a.created_at,s.username FROM audit a LEFT JOIN staff s ON s.id=a.staff_id ORDER BY a.id DESC LIMIT 200')).rows;}
 }

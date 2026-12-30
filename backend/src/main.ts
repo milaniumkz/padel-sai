@@ -3,11 +3,11 @@ import {Inject,Controller,Get,Post,Body,Param,Query,Headers,Req,Module,Exception
 import {NestFactory} from '@nestjs/core';import {NestExpressApplication} from '@nestjs/platform-express';import helmet from 'helmet';
 import {resolve} from 'path';
 import {AuthService} from './auth';import {WhatsAppService} from './whatsapp';import {ClubService} from './club';import {StaffService} from './staff';
-import {db} from './db';import {secret} from './security';
+import {db} from './db';import {PushService} from './push';import {secret} from './security';
 const clients:['client']=['client'], staff:['admin','reception']=['admin','reception'],admins:['admin']=['admin'];
 @Controller('api/v1')
 class Api{
- constructor(@Inject(AuthService) private auth:AuthService,@Inject(ClubService) private club:ClubService,@Inject(StaffService) private s:StaffService,@Inject(WhatsAppService) private wa:WhatsAppService){}
+ constructor(@Inject(AuthService) private auth:AuthService,@Inject(ClubService) private club:ClubService,@Inject(StaffService) private s:StaffService,@Inject(WhatsAppService) private wa:WhatsAppService,@Inject(PushService) private push:PushService){}
  @Get('health') async health(){await db.query('SELECT 1');return {ok:true};}
  @Post('auth/request') async request(@Body() b:any,@Req() req:any){return this.auth.issue(b.phone,req.ip);}
  @Post('auth/verify') async verify(@Body() b:any,@Req() req:any){return this.auth.verify(b.phone,b.code,b.challengeId,b.accept,req.ip);}
@@ -22,6 +22,7 @@ class Api{
  @Post('bookings/:id/cancel') async cancel(@Headers('authorization') h:string,@Param('id') id:string){return this.club.cancel(await this.auth.actor(h,[...clients,...staff]),id);}
  @Post('me/qr') async qr(@Headers('authorization') h:string){return this.club.qr((await this.auth.actor(h,clients)).id);}
  @Get('me/bonuses') async bonuses(@Headers('authorization') h:string){return this.club.bonuses((await this.auth.actor(h,clients)).id);}
+ @Post('me/push-token') async pushToken(@Headers('authorization') h:string,@Body() b:any){return this.push.register((await this.auth.actor(h,clients)).id,h,b);}
  @Get('me/inbox') async inbox(@Headers('authorization') h:string){return this.club.inbox((await this.auth.actor(h,clients)).id);}
  @Post('me/inbox/read') async readInbox(@Headers('authorization') h:string){return this.club.readInbox((await this.auth.actor(h,clients)).id);}
  @Get('admin/courts') async courts(@Headers('authorization') h:string){await this.auth.actor(h,staff);return this.s.courts();}
@@ -40,12 +41,14 @@ class Api{
  @Post('admin/bookings/:id/paid') async paid(@Headers('authorization') h:string,@Param('id') id:string){return this.club.markPaid(await this.auth.actor(h,staff),id);}
  @Get('admin/customer/:id/bonuses') async staffBonuses(@Headers('authorization') h:string,@Param('id') id:string){await this.auth.actor(h,staff);return this.club.bonuses(id);}
  @Post('admin/bonus') async changeBonus(@Headers('authorization') h:string,@Body() b:any){return this.club.bonusChange(await this.auth.actor(h,staff),b);}
+ @Get('admin/deletions') async deletions(@Headers('authorization') h:string){await this.auth.actor(h,admins);return this.s.deletionRequests();}
+ @Post('admin/deletions/:id/complete') async deletionComplete(@Headers('authorization') h:string,@Param('id') id:string){return this.s.completeDeletion(await this.auth.actor(h,admins),id);}
  @Get('admin/audit') async audits(@Headers('authorization') h:string){await this.auth.actor(h,admins);return this.s.audit();}
  @Get('admin/whatsapp') async waStatus(@Headers('authorization') h:string){await this.auth.actor(h,admins);return this.wa.status();}
  @Post('admin/whatsapp/connect') async waConnect(@Headers('authorization') h:string){await this.auth.actor(h,admins);return this.wa.connect();}
  @Post('admin/whatsapp/disconnect') async waDisconnect(@Headers('authorization') h:string){await this.auth.actor(h,admins);return this.wa.disconnect();}
 }
-@Module({controllers:[Api],providers:[AuthService,ClubService,StaffService,WhatsAppService]})
+@Module({controllers:[Api],providers:[AuthService,ClubService,StaffService,WhatsAppService,PushService]})
 export class AppModule{}
 @Catch()
 class SafeErrorFilter implements ExceptionFilter{
@@ -53,11 +56,11 @@ class SafeErrorFilter implements ExceptionFilter{
 }
 export async function bootstrap(port=Number(process.env.PORT||3000)){
  if(process.env.NODE_ENV!=='test'&&process.env.OTP_PROVIDER==='test')throw Error('TEST_OTP_PROHIBITED');
- secret('OTP_HMAC_SECRET');secret('QR_HMAC_SECRET');if(!process.env.DATABASE_URL)throw Error('DATABASE_URL required');
+ secret('OTP_HMAC_SECRET');secret('QR_HMAC_SECRET');if(!process.env.DATABASE_URL||(process.env.NODE_ENV==='production'&&process.env.DATABASE_URL.includes('replace_with_random_')))throw Error('DATABASE_URL required and must be configured');
  const app=await NestFactory.create<NestExpressApplication>(AppModule,{logger:['error','warn'],bodyParser:true});
  app.enableShutdownHooks();app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],imgSrc:["'self'",'data:'],connectSrc:["'self'"],scriptSrc:["'self'"],styleSrc:["'self'"]}}}));
  app.use((req:any,res:any,next:any)=>{res.setHeader('Cache-Control','no-store');next();});
  const origin=process.env.WEB_ORIGIN;if(origin)app.enableCors({origin,methods:['GET','POST'],allowedHeaders:['Authorization','Content-Type'],credentials:false});
- app.useGlobalFilters(new SafeErrorFilter());app.useStaticAssets(resolve('public'),{prefix:'/admin/',index:'index.html'});await app.listen(port,process.env.HOST||'127.0.0.1');return app;
+ app.useGlobalFilters(new SafeErrorFilter());app.useStaticAssets(resolve('public'),{prefix:'/admin/',index:'index.html'});app.useStaticAssets(resolve('account'),{prefix:'/account/',index:'index.html'});await app.listen(port,process.env.HOST||'127.0.0.1');return app;
 }
 if(require.main===module){bootstrap().catch(e=>{console.error('Startup failed',e.message);process.exitCode=1;});}

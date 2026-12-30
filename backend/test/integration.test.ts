@@ -8,7 +8,7 @@ async function req(path:string,body?:any,token?:string){const r=await fetch(base
 async function login(p:string){const issue=await req('auth/request',{phone:p});assert.equal(issue.status,201);const code=wa.consumeTestCode(p);assert.ok(code);const verified=await req('auth/verify',{phone:p,code,challengeId:issue.data.challengeId,accept:true});assert.equal(verified.status,201);return verified.data;}
 before(async()=>{
  execFileSync('node',['--import','tsx','src/migrate.ts'],{stdio:'inherit'});
- await db.query('TRUNCATE audit, notifications, bonus_allocations, bonus_lots, bonus_ledger, visits, access_tokens, memberships, plans, appointments, courts, sessions, otp_challenges, throttle, account_deletion_requests, clients, staff, whatsapp_session RESTART IDENTITY CASCADE');
+ await db.query('TRUNCATE push_delivery, push_devices, audit, notifications, bonus_allocations, bonus_lots, bonus_ledger, visits, access_tokens, memberships, plans, appointments, courts, sessions, otp_challenges, throttle, account_deletion_requests, clients, staff, whatsapp_session RESTART IDENTITY CASCADE');
  for(const [username,role] of [['admin','admin'],['reception','reception']])await db.query('INSERT INTO staff(username,password_hash,role) VALUES($1,$2,$3)',[username,passwordHash('test-passphrase-123'),role]);
  app=await bootstrap(0);base=await app.getUrl();wa=app.get(WhatsAppService);
  adminToken=(await req('auth/staff',{username:'admin',password:'test-passphrase-123'})).data.token;
@@ -51,4 +51,35 @@ test('end-to-end booking concurrency, retry, cancellation, blocked interval and 
  assert.equal((await req('admin/bonus',{clientId:a.user.id,delta:-2000,requestKey:'over',reason:'Test'},adminToken)).status,409);
  assert.equal((await req('admin/bonus',{clientId:a.user.id,delta:100,requestKey:'unsafe',reason:'Test'},receptionToken)).status,403);
  assert.equal((await req('me/delete',{},b.token)).status,201);assert.equal((await req('me',undefined,b.token)).status,401);
+});
+test('expired OTP and QR, staff role boundaries, deletion and token revoke',async()=>{
+ const n='+77000000004',challenge=(await req('auth/request',{phone:n})).data,code=wa.consumeTestCode(n)!;
+ await db.query("UPDATE otp_challenges SET expires_at=now()-interval '1 second' WHERE id=$1",[challenge.challengeId]);
+ assert.equal((await req('auth/verify',{phone:n,code,challengeId:challenge.challengeId,accept:true})).status,401);
+ const c=await login(n);const qr=(await req('me/qr',{},c.token)).data.qr;
+ await db.query("UPDATE access_tokens SET expires_at=now()-interval '1 second' WHERE client_id=$1",[c.user.id]);
+ assert.equal((await req('admin/checkin',{qr},receptionToken)).status,409);
+ assert.equal((await req('me/push-token',{token:'synthetic-device-token',platform:'android'},c.token)).status,201);
+ assert.equal((await req('auth/logout',{},c.token)).status,201);
+ const d=await db.query("SELECT active FROM push_devices WHERE client_id=$1",[c.user.id]);assert.equal(d.rows[0].active,false);
+ const fresh=await login(n);assert.equal((await req('me/delete',{},fresh.token)).status,201);
+ assert.equal((await req('admin/deletions',undefined,receptionToken)).status,403);
+ assert.equal((await req('admin/deletions/'+c.user.id+'/complete',{},adminToken)).status,201);
+ const erased=await db.query('SELECT phone,name,deleted_at FROM clients WHERE id=$1',[c.user.id]);assert.equal(erased.rows[0].phone,null);assert.ok(erased.rows[0].deleted_at);assert.equal((await db.query('SELECT count(*)::int count FROM push_devices WHERE client_id=$1',[c.user.id])).rows[0].count,0);
+});
+test('bonus debit idempotency, rollback on cancellation, concurrent booking same-key and request-key mismatch',async()=>{
+ const c=await login('+77000000005');const day=new Date(Date.now()+172800000).toISOString().slice(0,10),available=(await req('slots?date='+day,undefined,c.token)).data;
+ const slot=available[0];assert.ok(slot);const args={courtId:slot.court_id,startsAt:slot.starts_at,priceKzt:slot.price_kzt,requestKey:'same-key'};
+ const x=await Promise.all([req('bookings',args,c.token),req('bookings',args,c.token)]);
+ assert.equal(x[0].status,201);assert.equal(x[1].status,201);assert.equal(x[0].data.id,x[1].data.id);
+ assert.equal((await req('bookings',{...args,startsAt:available[1].starts_at},c.token)).status,409);
+ const adj={clientId:c.user.id,delta:1000,requestKey:'credit',reason:'Synthetic'};
+ assert.equal((await req('admin/bonus',adj,adminToken)).status,201);
+ const debit={clientId:c.user.id,appointmentId:x[0].data.id,delta:-500,requestKey:'debit',reason:'Synthetic'};
+ const debitResults=await Promise.all([req('admin/bonus',debit,receptionToken),req('admin/bonus',debit,receptionToken)]);
+ assert.equal(debitResults[0].status,201);assert.equal(debitResults[0].data.id,debitResults[1].data.id);
+ assert.equal((await req('me/bonuses',undefined,c.token)).data.balance,500);
+ assert.equal((await req('bookings/'+x[0].data.id+'/cancel',{},c.token)).status,201);
+ assert.equal((await req('bookings/'+x[0].data.id+'/cancel',{},c.token)).status,201);
+ assert.equal((await req('me/bonuses',undefined,c.token)).data.balance,1000);
 });

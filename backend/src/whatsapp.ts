@@ -52,7 +52,7 @@ export class WhatsAppService implements OnModuleDestroy {
  }
  async disconnect(){
    const c=this.client;++this.generation;this.state='disconnected';this.qr=undefined;this.qrExpires=0;this.client=undefined;this.sessionSaved=false;
-   if(c){try{await c.logout();}finally{await c.destroy().catch(()=>{});}}
+   if(c){try{await c.logout();}catch{console.error('WhatsApp remote logout failed; remove linked device in phone');}finally{await c.destroy().catch(()=>{});}}
    await db.query("DELETE FROM whatsapp_session WHERE session_name='RemoteAuth-sai'");return this.status();
  }
  async send(phone:string,code:string){

@@ -5,6 +5,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:uuid/uuid.dart';
 import 'api.dart';
+import 'push.dart';
 
 const ink = Color(0xff111923),
     lime = Color(0xffd4f34a),
@@ -92,6 +93,7 @@ class _PadelAppState extends State<PadelApp> {
   bool busy = true;
   bool kk = false;
   bool offline = false;
+  final PushRegistrar _push = PushRegistrar();
   ClubApi get api => widget.api;
   @override
   void initState() {
@@ -107,6 +109,7 @@ class _PadelAppState extends State<PadelApp> {
         try {
           me = Map<String, dynamic>.from(await api.get('me'));
           kk = me?['user']?['language'] == 'kk';
+          unawaited(_push.attach(api));
         } catch (e) {
           if (e is ApiError && e.status == 401) {
             await widget.store.write('token', null);
@@ -125,6 +128,7 @@ class _PadelAppState extends State<PadelApp> {
     api.token = result['token'];
     await widget.store.write('token', api.token);
     await refresh();
+    unawaited(_push.attach(api));
   }
 
   Future<void> refresh() async {
@@ -148,6 +152,7 @@ class _PadelAppState extends State<PadelApp> {
   }
 
   Future<void> clearSession() async {
+    _push.detach();
     api.token = null;
     await widget.store.write('token', null);
     await widget.store.write('pending_booking', null);
@@ -170,6 +175,12 @@ class _PadelAppState extends State<PadelApp> {
   void language(bool value) {
     setState(() => kk = value);
     unawaited(widget.store.write('lang', value ? 'kk' : 'ru'));
+  }
+
+  @override
+  void dispose() {
+    _push.detach();
+    super.dispose();
   }
 
   @override
@@ -413,15 +424,19 @@ class _LoginState extends State<LoginScreen> {
                       ),
                     ),
                     if (challenge == null)
-                      CheckboxListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        value: consent,
-                        onChanged: (v) => setState(() => consent = v ?? false),
-                        title: Text(
-                          t(
-                            'Согласен с условиями и политикой обработки данных для входа и бронирования.',
-                            'Кіру және брондау үшін деректерді өңдеу шарттарымен келісемін.',
+                      Material(
+                        color: Colors.transparent,
+                        child: CheckboxListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          value: consent,
+                          onChanged: (v) =>
+                              setState(() => consent = v ?? false),
+                          title: Text(
+                            t(
+                              'Согласен с условиями и политикой обработки данных для входа и бронирования.',
+                              'Кіру және брондау үшін деректерді өңдеу шарттарымен келісемін.',
+                            ),
                           ),
                         ),
                       ),
@@ -516,6 +531,21 @@ class _ClubState extends State<ClubShell> {
   int index = 0;
   String? err;
   bool loading = false;
+  @override
+  void initState() {
+    super.initState();
+    if ((widget.me['user']?['name'] ?? '').toString().isEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(profile());
+      });
+    }
+  }
+
+  void selectTab(int i) {
+    setState(() => index = i);
+    if (i == 0 || i == 2 || i == 3) unawaited(action(widget.refresh));
+  }
+
   String t(String a, String b) => widget.kk ? b : a;
   Json get user => Map<String, dynamic>.from(widget.me['user'] ?? {});
   Json? get member => widget.me['membership'] == null
@@ -660,7 +690,7 @@ class _ClubState extends State<ClubShell> {
                   4,
                   (i) => Expanded(
                     child: InkWell(
-                      onTap: () => setState(() => index = i),
+                      onTap: () => selectTab(i),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(vertical: 10),
                         child: Column(
@@ -744,7 +774,7 @@ class _ClubState extends State<ClubShell> {
           sub: next == null
               ? t('Нет предстоящих игр', 'Алдағы ойын жоқ')
               : '${dmy(next!['starts_at'])} · ${hm(next!['starts_at'])}\n${next!['court_name']}',
-          onTap: () => setState(() => index = 1),
+          onTap: () => selectTab(1),
         ),
         const SizedBox(height: 12),
         Row(
@@ -758,7 +788,7 @@ class _ClubState extends State<ClubShell> {
                     : member!['remaining'] == null
                     ? t('Безлимит', 'Шектеусіз')
                     : '${member!['remaining']} / ${member!['allowance']}',
-                onTap: () => setState(() => index = 2),
+                onTap: () => selectTab(2),
               ),
             ),
             const SizedBox(width: 10),
@@ -767,7 +797,7 @@ class _ClubState extends State<ClubShell> {
                 icon: Icons.card_giftcard,
                 title: t('Бонусы', 'Бонус'),
                 sub: '${widget.me['bonusBalance'] ?? 0}',
-                onTap: () => setState(() => index = 3),
+                onTap: () => selectTab(3),
               ),
             ),
           ],
@@ -962,6 +992,11 @@ class _ClubState extends State<ClubShell> {
                         'booking_cancelled': t(
                           'Бронь отменена',
                           'Бронь жойылды',
+                        ),
+                        'booking_reminder': t('Скоро игра', 'Ойын жақында'),
+                        'membership_expiring': t(
+                          'Абонемент скоро истечёт',
+                          'Абонемент мерзімі аяқталады',
                         ),
                         'bonus_earned': t('Начислены бонусы', 'Бонус берілді'),
                       }[item['kind']] ??
@@ -1174,8 +1209,9 @@ class _BookingPageState extends State<BookingPage> {
     } catch (e) {
       if (e is ApiError && e.status == 401) {
         await widget.onExpired();
-      } else if (mounted)
+      } else if (mounted) {
         setState(() => error = readableError(e, widget.kk));
+      }
     }
   }
 
@@ -1252,11 +1288,9 @@ class _BookingPageState extends State<BookingPage> {
                   ),
                 ),
                 const SizedBox(height: 18),
-                Container(
-                  decoration: BoxDecoration(
-                    color: tile,
-                    borderRadius: BorderRadius.circular(15),
-                  ),
+                Material(
+                  color: tile,
+                  borderRadius: BorderRadius.circular(15),
                   child: SwitchListTile(
                     value: court == null,
                     onChanged: pending != null
@@ -1514,8 +1548,9 @@ class _MembershipPageState extends State<MembershipPage> {
     } catch (e) {
       if (e is ApiError && e.status == 401) {
         await widget.onExpired();
-      } else if (mounted)
+      } else if (mounted) {
         setState(() => error = readableError(e, widget.kk));
+      }
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -1537,7 +1572,7 @@ class _MembershipPageState extends State<MembershipPage> {
       children: [
         Container(
           padding: const EdgeInsets.all(20),
-          height: 350,
+          constraints: const BoxConstraints(minHeight: 315),
           decoration: BoxDecoration(
             color: ink,
             borderRadius: BorderRadius.circular(22),
@@ -1551,7 +1586,7 @@ class _MembershipPageState extends State<MembershipPage> {
                     borderRadius: BorderRadius.circular(12),
                     child: Image.asset(
                       'assets/club_card.png',
-                      width: 195,
+                      width: 175,
                       fit: BoxFit.cover,
                     ),
                   ),
@@ -1569,81 +1604,91 @@ class _MembershipPageState extends State<MembershipPage> {
                       letterSpacing: -1,
                     ),
                   ),
-                  const SizedBox(height: 16),
-                  Text(
-                    widget.name,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w700,
-                      fontSize: 22,
-                    ),
-                  ),
-                  const SizedBox(height: 9),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: active ? lime : tile,
-                      borderRadius: BorderRadius.circular(24),
-                    ),
-                    child: Text(
-                      active
-                          ? t('Активен', 'Белсенді')
-                          : t('Не активен', 'Белсенді емес'),
-                      style: const TextStyle(
-                        color: ink,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                  ),
-                  const Spacer(),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: Column(
-                      children: [
-                        if (code != null)
-                          Container(
-                            color: Colors.white,
-                            padding: const EdgeInsets.all(5),
-                            child: QrImageView(
-                              data: code!,
-                              size: 118,
-                              backgroundColor: Colors.white,
+                  const SizedBox(height: 18),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              widget.name,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 22,
+                              ),
                             ),
-                          )
-                        else
-                          SizedBox(
-                            width: 130,
-                            child: FilledButton(
-                              onPressed: busy ? null : qr,
-                              child: Text(t('Получить QR', 'QR алу')),
-                            ),
-                          ),
-                        const SizedBox(height: 7),
-                        Text(
-                          code == null
-                              ? t('Для входа', 'Кіру үшін')
-                              : t(
-                                  'Покажите QR\nна входе',
-                                  'Кіргенде QR\nкөрсетіңіз',
+                            const SizedBox(height: 9),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: active ? lime : tile,
+                                borderRadius: BorderRadius.circular(24),
+                              ),
+                              child: Text(
+                                active
+                                    ? t('Активен', 'Белсенді')
+                                    : t('Не активен', 'Белсенді емес'),
+                                style: const TextStyle(
+                                  color: ink,
+                                  fontWeight: FontWeight.w800,
                                 ),
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w700,
-                          ),
+                              ),
+                            ),
+                          ],
                         ),
-                        if (code != null)
-                          Text(
-                            '${expiry!.difference(DateTime.now()).inSeconds.clamp(0, 90)} с',
-                            style: const TextStyle(color: lime),
-                          ),
-                      ],
-                    ),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 130,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (code != null)
+                              Container(
+                                color: Colors.white,
+                                padding: const EdgeInsets.all(5),
+                                child: QrImageView(
+                                  data: code!,
+                                  size: 118,
+                                  backgroundColor: Colors.white,
+                                ),
+                              )
+                            else
+                              FilledButton(
+                                onPressed: busy ? null : qr,
+                                child: Text(t('Получить QR', 'QR алу')),
+                              ),
+                            const SizedBox(height: 7),
+                            Text(
+                              code == null
+                                  ? t('Для входа', 'Кіру үшін')
+                                  : t(
+                                      'Покажите QR\nна входе',
+                                      'Кіргенде QR\nкөрсетіңіз',
+                                    ),
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            if (code != null)
+                              Text(
+                                '${expiry!.difference(DateTime.now()).inSeconds.clamp(0, 90)} с',
+                                style: const TextStyle(color: lime),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: 35),
                 ],
               ),
             ],
@@ -1718,6 +1763,12 @@ class _BonusPageState extends State<BonusPage> {
     unawaited(load());
   }
 
+  @override
+  void didUpdateWidget(covariant BonusPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.balance != widget.balance) unawaited(load());
+  }
+
   Future<void> load() async {
     try {
       final r = await widget.api.get('me/bonuses');
@@ -1725,8 +1776,9 @@ class _BonusPageState extends State<BonusPage> {
     } catch (e) {
       if (e is ApiError && e.status == 401) {
         await widget.onExpired();
-      } else if (mounted)
+      } else if (mounted) {
         setState(() => error = readableError(e, widget.kk));
+      }
     }
   }
 
@@ -1832,11 +1884,9 @@ class _BonusPageState extends State<BonusPage> {
           for (final item in list)
             Padding(
               padding: const EdgeInsets.only(bottom: 10),
-              child: Container(
-                decoration: BoxDecoration(
-                  color: tile,
-                  borderRadius: BorderRadius.circular(16),
-                ),
+              child: Material(
+                color: tile,
+                borderRadius: BorderRadius.circular(16),
                 child: ListTile(
                   leading: const Icon(Icons.event_outlined),
                   title: Text(

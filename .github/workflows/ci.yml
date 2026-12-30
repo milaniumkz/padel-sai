@@ -2,6 +2,9 @@ name: Isolated QA
 on:
   push:
   pull_request:
+concurrency:
+  group: qa-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

@@ -2,7 +2,7 @@ import {createHash,createHmac,randomBytes,scryptSync,timingSafeEqual} from 'cryp
 import {BadRequestException} from '@nestjs/common';
 export const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
 export const token=()=>randomBytes(32).toString('base64url');
-export function secret(name:string){const s=process.env[name];if(!s||s.length<32)throw Error(name+' must be >=32 characters');return s;}
+export function secret(name:string){const s=process.env[name];if(!s||s.length<32||(process.env.NODE_ENV==='production'&&s.startsWith('replace_')))throw Error(name+' must be >=32 characters');return s;}
 export function mac(s:string,key:string){return createHmac('sha256',key).update(s).digest('hex');}
 export function same(a:string,b:string){const aa=Buffer.from(a),bb=Buffer.from(b);return aa.length===bb.length&&timingSafeEqual(aa,bb);}
 export function phone(v:unknown){if(typeof v!=='string')throw new BadRequestException('PHONE_INVALID');const p=v.trim().replace(/[\s()-]/g,'').replace(/^8(?=\d{10}$)/,'+7');if(!/^\+[1-9]\d{7,14}$/.test(p))throw new BadRequestException('PHONE_INVALID');return p;}

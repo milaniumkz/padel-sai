@@ -1,7 +1,6 @@
 services:
   db:
     image: postgres:16
-    env_file: .env
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -15,7 +14,8 @@ services:
     restart: unless-stopped
   migrate:
     build: backend
-    env_file: .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
     command: ["node","dist/migrate.js"]
     depends_on:
       db:
