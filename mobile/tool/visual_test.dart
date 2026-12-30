@@ -2,7 +2,6 @@
 // flutter test tool/visual_test.dart --update-goldens
 // Synthetic app data only, no live API. Local system fonts are not redistributed.
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,10 +16,11 @@ void main() {
       '/System/Library/Fonts/Supplemental/Arial Bold.ttf',
     ]) {
       final file = File(p);
-      if (file.existsSync())
+      if (file.existsSync()) {
         loader.addFont(
           Future.value(ByteData.sublistView(file.readAsBytesSync())),
         );
+      }
     }
     await loader.load();
     final icons = FontLoader('MaterialIcons');

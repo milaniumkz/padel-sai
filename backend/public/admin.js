@@ -16,7 +16,7 @@ function today(){return new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Almaty',
 function isoLocal(v){return v+':00+05:00';}
 function clear(){if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}cancelAnimationFrame(raf);clearInterval(poll);panel.replaceChildren();}
 function reset(){clear();access='';role='';active='';$('workspace').hidden=true;$('login').hidden=false;$('logout').hidden=true;}
-$('loginForm').onsubmit=async e=>{e.preventDefault();try{const ret=await api('auth/staff',Object.fromEntries(new FormData(e.currentTarget)));access=ret.token;role=ret.role;e.currentTarget.reset();$('login').hidden=true;$('workspace').hidden=false;$('logout').hidden=false;tabs();await open('schedule');}catch(e){say(e.message,true);}};
+$('loginForm').onsubmit=async e=>{e.preventDefault();try{const ret=await api('auth/staff',Object.fromEntries(new FormData(e.currentTarget)));access=ret.token;role=ret.role;$('loginForm').reset();$('login').hidden=true;$('workspace').hidden=false;$('logout').hidden=false;tabs();await open('schedule');}catch(e){say(e.message,true);}};
 $('logout').onclick=async()=>{try{await api('auth/logout',{});}finally{reset();}};
 const tabsMap=[['schedule','Расписание'],['customer','Клиенты'],['checkin','QR / визит'],['courts','Корты'],['plans','Абонементы'],['settings','Правила'],['staff','Сотрудники'],['audit','Журнал'],['deletions','Удаление аккаунтов'],['whatsapp','WhatsApp']];
 function tabs(){const nav=$('tabs');nav.replaceChildren(...tabsMap.filter(([k])=>role==='admin'||['schedule','customer','checkin'].includes(k)).map(([key,title])=>btn(title,()=>open(key),key===active?'active':'')));}
