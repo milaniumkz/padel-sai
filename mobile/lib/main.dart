@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:uuid/uuid.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'api.dart';
 import 'push.dart';
 import 'logout_queue.dart';
@@ -69,6 +70,22 @@ String readableError(Object e, bool kk) {
       'Срок отмены истёк. Обратитесь на ресепшен.',
       'Бас тарту мерзімі өтті. Ресепшенге хабарласыңыз.',
     ],
+    'CLUB_NOT_CONFIGURED': [
+      'Клуб ещё не открыл бронирование.',
+      'Клуб брондауды әлі ашқан жоқ.',
+    ],
+    'SLOT_INVALID': [
+      'Интервал уже недоступен. Обновите расписание.',
+      'Уақыт қолжетімсіз. Кестені жаңартыңыз.',
+    ],
+    'BOOKING_WINDOW': [
+      'Выберите дату в доступном периоде.',
+      'Қолжетімді күнді таңдаңыз.',
+    ],
+    'BOOKING_NOT_CANCELLABLE': [
+      'Эту запись уже нельзя отменить.',
+      'Бұл жазбаны жою мүмкін емес.',
+    ],
     'SERVER_NOT_CONFIGURED': [
       'Сервер ещё не настроен.',
       'Сервер орнатылмаған.',
@@ -83,6 +100,116 @@ String readableError(Object e, bool kk) {
         'Не удалось выполнить действие. Попробуйте ещё раз.',
         'Әрекет орындалмады. Қайталап көріңіз.',
       ])[kk ? 1 : 0];
+}
+
+Future<void> showClubLinks(
+  BuildContext context,
+  ClubApi api,
+  bool kk, {
+  bool supportOnly = false,
+}) async {
+  String t(String ru, String kz) => kk ? kz : ru;
+  final response = api.get('public/links');
+  await showDialog<void>(
+    context: context,
+    builder: (c) => AlertDialog(
+      title: Text(
+        supportOnly
+            ? t('Поддержка', 'Қолдау')
+            : t('Условия и политика', 'Шарттар мен саясат'),
+      ),
+      content: FutureBuilder<dynamic>(
+        future: response,
+        builder: (c, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          if (snapshot.hasError) {
+            return Text(
+              t(
+                'Не удалось загрузить ссылки. Проверьте связь.',
+                'Сілтемелер жүктелмеді. Байланысты тексеріңіз.',
+              ),
+            );
+          }
+          final links = snapshot.data is Map
+              ? snapshot.data as Map
+              : <String, dynamic>{};
+          Widget item(String label, String key) {
+            final raw = links[key];
+            final uri = raw is String ? Uri.tryParse(raw) : null;
+            final valid =
+                uri != null &&
+                ((uri.scheme == 'https' &&
+                        uri.host.isNotEmpty &&
+                        uri.userInfo.isEmpty) ||
+                    (key == 'supportUrl' &&
+                        uri.scheme == 'mailto' &&
+                        uri.path.contains('@')));
+            return ListTile(
+              title: Text(label),
+              subtitle: valid
+                  ? null
+                  : Text(t('Пока не настроено клубом', 'Клуб әлі баптамаған')),
+              enabled: valid,
+              onTap: valid
+                  ? () async {
+                      try {
+                        if (!await launchUrl(
+                              uri,
+                              mode: LaunchMode.externalApplication,
+                            ) &&
+                            c.mounted) {
+                          ScaffoldMessenger.of(c).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                t(
+                                  'Не удалось открыть ссылку',
+                                  'Сілтемені ашу мүмкін болмады',
+                                ),
+                              ),
+                            ),
+                          );
+                        }
+                      } catch (_) {
+                        if (c.mounted) {
+                          ScaffoldMessenger.of(c).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                t(
+                                  'Не удалось открыть ссылку',
+                                  'Сілтемені ашу мүмкін болмады',
+                                ),
+                              ),
+                            ),
+                          );
+                        }
+                      }
+                    }
+                  : null,
+            );
+          }
+
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (!supportOnly)
+                item(t('Условия клуба', 'Клуб шарттары'), 'termsUrl'),
+              if (!supportOnly)
+                item(
+                  t('Политика конфиденциальности', 'Құпиялылық саясаты'),
+                  'privacyUrl',
+                ),
+              item(t('Связаться с клубом', 'Клубпен байланысу'), 'supportUrl'),
+            ],
+          );
+        },
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(c), child: const Text('OK')),
+      ],
+    ),
+  );
 }
 
 class PadelApp extends StatefulWidget {
@@ -540,6 +667,13 @@ class _LoginState extends State<LoginScreen> {
                               onPressed: () => Navigator.pop(c),
                               child: const Text('OK'),
                             ),
+                            TextButton(
+                              onPressed: () =>
+                                  showClubLinks(c, widget.api, widget.kk),
+                              child: Text(
+                                t('Документы клуба', 'Клуб құжаттары'),
+                              ),
+                            ),
                           ],
                         ),
                       ),
@@ -908,6 +1042,7 @@ class _ClubState extends State<ClubShell> {
   );
   Future<void> profile() async {
     final controller = TextEditingController(text: user['name'] ?? '');
+    final needsName = controller.text.trim().isEmpty;
     bool lang = widget.kk;
     final navigator = Navigator.of(context);
     final route = ModalBottomSheetRoute<String>(
@@ -916,6 +1051,8 @@ class _ClubState extends State<ClubShell> {
         to: navigator.context,
       ),
       isScrollControlled: true,
+      isDismissible: !needsName,
+      enableDrag: !needsName,
       backgroundColor: cream,
       builder: (c) => StatefulBuilder(
         builder: (c, ss) => SafeArea(
@@ -999,27 +1136,17 @@ class _ClubState extends State<ClubShell> {
                       ),
                     ),
                   TextButton(
-                    onPressed: () => showDialog(
-                      context: c,
-                      builder: (d) => AlertDialog(
-                        title: Text(
-                          t('Условия и данные', 'Шарттар мен деректер'),
-                        ),
-                        content: Text(
-                          t(
-                            'Телефон используется для входа; данные брони, посещений и бонусов — для обслуживания клуба. Оплата производится в клубе. Обратитесь на ресепшен по вопросам данных.',
-                            'Телефон кіру үшін, брондау және бонус деректері клуб қызметі үшін қолданылады. Төлем клубта. Деректер бойынша ресепшенге хабарласыңыз.',
-                          ),
-                        ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(d),
-                            child: const Text('OK'),
-                          ),
-                        ],
-                      ),
-                    ),
+                    onPressed: () => showClubLinks(c, widget.api, widget.kk),
                     child: Text(t('Условия и политика', 'Шарттар мен саясат')),
+                  ),
+                  TextButton(
+                    onPressed: () => showClubLinks(
+                      c,
+                      widget.api,
+                      widget.kk,
+                      supportOnly: true,
+                    ),
+                    child: Text(t('Поддержка', 'Қолдау')),
                   ),
                   TextButton(
                     onPressed: () async {
@@ -1124,6 +1251,10 @@ class _ClubState extends State<ClubShell> {
                           'Бронь жойылды',
                         ),
                         'booking_reminder': t('Скоро игра', 'Ойын жақында'),
+                        'booking_no_show': t(
+                          'Отмечена неявка',
+                          'Келмегені белгіленді',
+                        ),
                         'membership_expiring': t(
                           'Абонемент скоро истечёт',
                           'Абонемент мерзімі аяқталады',
@@ -1212,7 +1343,7 @@ class _BookingPageState extends State<BookingPage> {
   Json? selected, pending;
   bool busy = false, submitting = false;
   String? error;
-  String? court;
+  String? court, courtType;
   int generation = 0;
   String t(String a, String b) => widget.kk ? b : a;
   @override
@@ -1276,6 +1407,21 @@ class _BookingPageState extends State<BookingPage> {
       error = null;
     });
     try {
+      if (pending != null) {
+        final own = List<dynamic>.from(await widget.api.get('bookings'));
+        if (own.any((b) => b['request_key'] == pending!['requestKey'])) {
+          await widget.store.write('pending_booking', null);
+          if (mounted) {
+            setState(() {
+              pending = null;
+              selected = null;
+            });
+          }
+          await load();
+          await widget.onBooked();
+          return;
+        }
+      }
       pending ??= {
         'courtId': selected!['court_id'],
         'startsAt': selected!['starts_at'],
@@ -1351,6 +1497,11 @@ class _BookingPageState extends State<BookingPage> {
     final courts = c
         .map((id) => slots.firstWhere((s) => s['court_id'] == id))
         .toList();
+    final types = courts.map((c) => c['type'].toString()).toSet().toList()
+      ..sort();
+    final visibleCourts = courts
+        .where((c) => courtType == null || c['type'] == courtType)
+        .toList();
     final now = DateTime.now().toUtc().add(const Duration(hours: 5));
     final names = widget.kk
         ? ['Дс', 'Сс', 'Ср', 'Бс', 'Жм', 'Сб', 'Жс']
@@ -1383,6 +1534,7 @@ class _BookingPageState extends State<BookingPage> {
                                     day = d;
                                     selected = null;
                                     court = null;
+                                    courtType = null;
                                   });
                                   unawaited(load());
                                 },
@@ -1418,6 +1570,31 @@ class _BookingPageState extends State<BookingPage> {
                   ),
                 ),
                 const SizedBox(height: 18),
+                if (types.length > 1) ...[
+                  DropdownButtonFormField<String>(
+                    key: ValueKey(courtType),
+                    initialValue: types.contains(courtType) ? courtType : '',
+                    items: [
+                      DropdownMenuItem(
+                        value: '',
+                        child: Text(t('Все типы', 'Барлық түрлер')),
+                      ),
+                      for (final type in types)
+                        DropdownMenuItem(value: type, child: Text(type)),
+                    ],
+                    onChanged: pending != null
+                        ? null
+                        : (v) => setState(() {
+                            courtType = v == null || v.isEmpty ? null : v;
+                            court = null;
+                            selected = null;
+                          }),
+                    decoration: InputDecoration(
+                      labelText: t('Тип корта', 'Корт түрі'),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
                 Material(
                   color: tile,
                   borderRadius: BorderRadius.circular(15),
@@ -1426,9 +1603,9 @@ class _BookingPageState extends State<BookingPage> {
                     onChanged: pending != null
                         ? null
                         : (v) => setState(
-                            () => court = v || courts.isEmpty
+                            () => court = v || visibleCourts.isEmpty
                                 ? null
-                                : courts.first['court_id'],
+                                : visibleCourts.first['court_id'],
                           ),
                     title: Text(
                       t('Все корты', 'Барлық корттар'),
@@ -1441,7 +1618,7 @@ class _BookingPageState extends State<BookingPage> {
                   DropdownButtonFormField<String>(
                     initialValue: c.contains(court) ? court : null,
                     items: [
-                      for (final s in courts)
+                      for (final s in visibleCourts)
                         DropdownMenuItem(
                           value: s['court_id'],
                           child: Text(s['name']),
@@ -1473,7 +1650,7 @@ class _BookingPageState extends State<BookingPage> {
                       ),
                     ),
                   ),
-                for (final courtRow in courts.where(
+                for (final courtRow in visibleCourts.where(
                   (s) => court == null || s['court_id'] == court,
                 )) ...[
                   Padding(
@@ -1568,7 +1745,15 @@ class _BookingPageState extends State<BookingPage> {
                           Text(
                             '${{'confirmed': t('Подтверждена', 'Расталды'), 'visited': t('Посещена', 'Қатысты'), 'cancelled': t('Отменена', 'Жойылды'), 'no_show': t('Неявка', 'Келмеді')}[b['status']] ?? b['status']} · ${money(b['price_kzt'])}',
                           ),
-                          if (b['status'] == 'confirmed')
+                          Text(
+                            b['refunded_at'] != null
+                                ? t('Возврат подтверждён', 'Қайтарым расталды')
+                                : b['paid_at'] != null
+                                ? t('Оплачено', 'Төленген')
+                                : t('Не оплачено', 'Төленбеген'),
+                          ),
+                          if (b['status'] == 'confirmed' &&
+                              b['paid_at'] == null)
                             TextButton(
                               onPressed: () => cancel(b['id']),
                               child: Text(t('Отменить', 'Бас тарту')),
@@ -1856,8 +2041,12 @@ class _MembershipPageState extends State<MembershipPage> {
           sub: m == null
               ? t('Обратитесь на ресепшен', 'Ресепшенге хабарласыңыз')
               : t(
-                  'Действует до ${dmy(m['valid_until'])}',
-                  '${dmy(m['valid_until'])} дейін',
+                  m['valid_from'] != null
+                      ? 'С ${dmy(m['valid_from'])} до ${dmy(m['valid_until'])}'
+                      : 'Действует до ${dmy(m['valid_until'])}',
+                  m['valid_from'] != null
+                      ? '${dmy(m['valid_from'])} – ${dmy(m['valid_until'])}'
+                      : '${dmy(m['valid_until'])} дейін',
                 ),
         ),
         if (code != null)
@@ -1929,6 +2118,9 @@ class _BonusPageState extends State<BonusPage> {
   Widget build(BuildContext context) {
     final list = List<dynamic>.from(data?['history'] ?? []),
         bal = data?['balance'] ?? widget.balance;
+    final rules = data?['settings'];
+    String rulePercent(dynamic x) =>
+        ((x as num) / 100).toStringAsFixed((x % 100) == 0 ? 0 : 2);
     return RefreshIndicator(
       onRefresh: load,
       child: ListView(
@@ -2004,9 +2196,15 @@ class _BonusPageState extends State<BonusPage> {
                 title: Text(t('Использовать бонусы', 'Бонустарды пайдалану')),
                 content: Text(
                   t(
-                    'Назовите номер телефона на ресепшене. Сотрудник уточнит доступное списание по правилам клуба; бонусы не являются денежным балансом.',
-                    'Ресепшенде телефон нөміріңізді айтыңыз. Қызметкер клуб ережелері бойынша бонустарды есептейді. Бонус ақша емес.',
-                  ),
+                        'Назовите номер телефона на ресепшене. Сотрудник уточнит доступное списание по правилам клуба; бонусы не являются денежным балансом.',
+                        'Ресепшенде телефон нөміріңізді айтыңыз. Қызметкер клуб ережелері бойынша бонустарды есептейді. Бонус ақша емес.',
+                      ) +
+                      (rules is Map && rules['configured'] == true
+                          ? t(
+                              '\n\nНачисление: ${rulePercent(rules['bonus_rate_bps'])}%\nЛимит списания: ${rulePercent(rules['bonus_redeem_max_bps'])}%\nСрок: ${rules['bonus_validity_days']} дней',
+                              '\n\nЕсептеу: ${rulePercent(rules['bonus_rate_bps'])}%\nЕсептен шығару лимиті: ${rulePercent(rules['bonus_redeem_max_bps'])}%\nМерзімі: ${rules['bonus_validity_days']} күн',
+                            )
+                          : ''),
                 ),
                 actions: [
                   TextButton(

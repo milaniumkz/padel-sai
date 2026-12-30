@@ -153,6 +153,62 @@ class SwitchingApi extends FakeApi {
   }
 }
 
+class AcceptanceApi extends FakeApi {
+  final saved = <Json>[];
+  int submits = 0;
+  bool dropFirst = true;
+  @override
+  Future<dynamic> get(String path) async {
+    if (path == 'bookings') return saved;
+    if (path == 'public/links') {
+      return {
+        'supportUrl': 'https://support.example.invalid',
+        'privacyUrl': 'https://privacy.example.invalid',
+        'termsUrl': 'https://terms.example.invalid',
+      };
+    }
+    if (path.startsWith('slots?')) {
+      final rows = List<dynamic>.from(await super.get(path));
+      rows.add({
+        'court_id': 'court-1',
+        'name': 'Корт 1',
+        'type': 'Single',
+        'starts_at': '2026-12-30T14:30:00Z',
+        'price_kzt': 12000,
+      });
+      return rows;
+    }
+    return super.get(path);
+  }
+
+  @override
+  Future<dynamic> post(String path, Json body) async {
+    if (path == 'bookings') {
+      submits++;
+      saved.add({
+        'id': 'synthetic-confirmed',
+        'request_key': body['requestKey'],
+        'court_name': 'Корт 2',
+        'starts_at': body['startsAt'],
+        'price_kzt': body['priceKzt'],
+        'status': 'confirmed',
+        'paid_at': null,
+      });
+      if (dropFirst) {
+        dropFirst = false;
+        throw const ApiError('NETWORK_TIMEOUT', 0);
+      }
+      return saved.last;
+    }
+    if (path == 'me/profile') {
+      me['user']['language'] = body['language'];
+      me['user']['name'] = body['name'];
+      return me;
+    }
+    return super.post(path, body);
+  }
+}
+
 void main() {
   testWidgets('WhatsApp login follows phone, consent, code, then club', (
     tester,
@@ -288,5 +344,61 @@ void main() {
     expect(store.data[LogoutQueue.storageKey], isNull);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
+  });
+  testWidgets(
+    'acceptance: type filter and response loss reconcile original booking',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final api = AcceptanceApi(), store = MemoryStore({'token': 'synthetic'});
+      await tester.pumpWidget(PadelApp(api: api, store: store));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Забронировать корт'));
+      await tester.pumpAndSettle();
+      expect(find.text('Тип корта'), findsOneWidget);
+      await tester.tap(find.byType(DropdownButtonFormField<String>).first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Double').last);
+      await tester.pumpAndSettle();
+      expect(find.text('Корт 1 · Single'), findsNothing);
+      await tester.tap(find.text('19:00'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Подтвердить бронь'));
+      await tester.pumpAndSettle();
+      expect(api.submits, 1);
+      expect(store.data['pending_booking'], isNotNull);
+      expect(find.text('Проверить / повторить бронь'), findsOneWidget);
+      await tester.tap(find.text('Проверить / повторить бронь'));
+      await tester.pumpAndSettle();
+      expect(api.submits, 1);
+      expect(store.data['pending_booking'], isNull);
+      await tester.ensureVisible(find.text('Не оплачено'));
+      expect(find.text('Не оплачено'), findsOneWidget);
+    },
+  );
+  testWidgets('acceptance: support policy links and Kazakh navigation', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final api = AcceptanceApi();
+    await tester.pumpWidget(
+      PadelApp(api: api, store: MemoryStore({'token': 'synthetic'})),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.account_circle_outlined));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Условия и политика'));
+    await tester.tap(find.text('Условия и политика'));
+    await tester.pumpAndSettle();
+    expect(find.text('Политика конфиденциальности'), findsOneWidget);
+    expect(find.text('Условия клуба'), findsOneWidget);
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(SwitchListTile));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Сохранить'));
+    await tester.pumpAndSettle();
+    expect(find.text('Сәлем, Алексей!'), findsOneWidget);
   });
 }

@@ -3,11 +3,12 @@ import {Inject,Controller,Get,Post,Body,Param,Query,Headers,Req,Module,Exception
 import {NestFactory} from '@nestjs/core';import {NestExpressApplication} from '@nestjs/platform-express';import helmet from 'helmet';
 import {resolve} from 'path';
 import {AuthService} from './auth';import {WhatsAppService} from './whatsapp';import {ClubService} from './club';import {StaffService} from './staff';
-import {db} from './db';import {PushService} from './push';import {secret} from './security';import {accountSupport} from './release';
+import {db} from './db';import {PushService} from './push';import {secret} from './security';import {accountSupport,publicLinks} from './release';
 const clients:['client']=['client'], staff:['admin','reception']=['admin','reception'],admins:['admin']=['admin'];
 @Controller('api/v1')
 class Api{
  constructor(@Inject(AuthService) private auth:AuthService,@Inject(ClubService) private club:ClubService,@Inject(StaffService) private s:StaffService,@Inject(WhatsAppService) private wa:WhatsAppService,@Inject(PushService) private push:PushService){}
+ @Get('public/links') publicLinks(){return publicLinks();}
  @Get('account/support') accountSupport(){return {url:accountSupport()};}
  @Get('health') async health(){await db.query('SELECT 1');return {ok:true};}
  @Post('auth/request') async request(@Body() b:any,@Req() req:any){return this.auth.issue(b.phone,req.ip);}
@@ -33,6 +34,9 @@ class Api{
  @Post('admin/plans') async savePlan(@Headers('authorization') h:string,@Body() b:any){return this.s.savePlan(await this.auth.actor(h,admins),b);}
  @Get('admin/settings') async settings(@Headers('authorization') h:string){await this.auth.actor(h,admins);return this.club.settings();}
  @Post('admin/settings') async saveSettings(@Headers('authorization') h:string,@Body() b:any){return this.s.settings(await this.auth.actor(h,admins),b);}
+ @Get('admin/staff') async listStaff(@Headers('authorization') h:string){await this.auth.actor(h,admins);return this.s.listStaff();}
+ @Post('admin/staff/:id') async editStaff(@Headers('authorization') h:string,@Param('id') id:string,@Body() b:any){return this.s.editStaff(await this.auth.actor(h,admins),id,b);}
+ @Get('admin/visits') async visits(@Headers('authorization') h:string,@Query('date') d:string){await this.auth.actor(h,staff);return this.s.visits(d);}
  @Post('admin/staff') async createStaff(@Headers('authorization') h:string,@Body() b:any){return this.s.staff(await this.auth.actor(h,admins),b);}
  @Get('admin/schedule') async schedule(@Headers('authorization') h:string,@Query('date') d:string){await this.auth.actor(h,staff);return this.s.schedule(d);}
  @Post('admin/block') async block(@Headers('authorization') h:string,@Body() b:any){return this.s.block(await this.auth.actor(h,staff),b);}
@@ -40,8 +44,10 @@ class Api{
  @Get('admin/customer') async customer(@Headers('authorization') h:string,@Query('phone') p:string){await this.auth.actor(h,staff);return this.s.customer(p);}
  @Post('admin/membership') async membership(@Headers('authorization') h:string,@Body() b:any){return this.s.activate(await this.auth.actor(h,admins),b);}
  @Post('admin/checkin') async checkin(@Headers('authorization') h:string,@Body() b:any){return this.club.checkin(await this.auth.actor(h,staff),b.qr,b.phone,b.minutes);}
+ @Post('admin/bookings/:id/no-show') async noShow(@Headers('authorization') h:string,@Param('id') id:string){return this.club.noShow(await this.auth.actor(h,staff),id);}
+ @Post('admin/bookings/:id/refund-confirmed') async refund(@Headers('authorization') h:string,@Param('id') id:string,@Body() b:any){return this.club.refundPaid(await this.auth.actor(h,admins),id,b);}
  @Post('admin/bookings/:id/paid') async paid(@Headers('authorization') h:string,@Param('id') id:string){return this.club.markPaid(await this.auth.actor(h,staff),id);}
- @Get('admin/customer/:id/bonuses') async staffBonuses(@Headers('authorization') h:string,@Param('id') id:string){await this.auth.actor(h,staff);return this.club.bonuses(id);}
+ @Get('admin/customer/:id/bonuses') async staffBonuses(@Headers('authorization') h:string,@Param('id') id:string){await this.auth.actor(h,staff);return this.club.bonuses(id,true);}
  @Post('admin/bonus') async changeBonus(@Headers('authorization') h:string,@Body() b:any){return this.club.bonusChange(await this.auth.actor(h,staff),b);}
  @Get('admin/deletions') async deletions(@Headers('authorization') h:string){await this.auth.actor(h,admins);return this.s.deletionRequests();}
  @Post('admin/deletions/:id/complete') async deletionComplete(@Headers('authorization') h:string,@Param('id') id:string){return this.s.completeDeletion(await this.auth.actor(h,admins),id);}

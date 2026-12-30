@@ -167,3 +167,60 @@ test('offline logout proof revokes only A and prevents delayed push registration
  const final=await db.query('SELECT client_id,active FROM push_devices WHERE token=$1',[device]);assert.deepEqual(final.rows,[{client_id:b.user.id,active:false}]);
  assert.equal((await req('me/inbox',undefined,b.token)).status,401);
 });
+test('acceptance: configured rounding, paid refund recorded once and no-show policies',async()=>{
+ const a=await login('+77000000071');
+ const settings={cancellationMinutes:0,checkinEarlyMinutes:30,membershipCooldownMinutes:60,bonusRateBps:100,bonusRedeemMaxBps:10000,bonusValidityDays:365,address:'Synthetic',contact:'Synthetic',bonusRounding:'nearest',cancelBonusPolicy:'restore_unexpired',noShowBonusPolicy:'restore_unexpired',refundBonusPolicy:'restore_unexpired'};
+ assert.equal((await req('admin/settings',settings,adminToken)).status,201);
+ const court=(await req('admin/courts',{name:'Acceptance court',type:'Single',priceKzt:250,slotMinutes:60,openMinute:0,closeMinute:1440},adminToken)).data;
+ const day=new Date(Date.now()+2*86400000).toISOString().slice(0,10);
+ const slots=(await req('slots?date='+day,undefined,a.token)).data.filter((s:any)=>s.court_id===court.id);
+ const make=async(i:number)=>{
+  const s=slots[i];const x=await req('bookings',{courtId:court.id,startsAt:s.starts_at,priceKzt:s.price_kzt,requestKey:'acceptance-'+i},a.token);assert.equal(x.status,201);return x.data;
+ };
+ const first=await make(0);
+ assert.equal((await req('admin/bookings/'+first.id+'/paid',{},receptionToken)).status,201);
+ const bonusBefore=(await req('me/bonuses',undefined,a.token)).data;assert.equal(bonusBefore.balance,3);
+ assert.equal((await req('admin/bookings/'+first.id+'/refund-confirmed',{reason:'Synthetic external refund',externalRefundConfirmed:true},receptionToken)).status,403);
+ assert.equal((await req('admin/bookings/'+first.id+'/refund-confirmed',{reason:'Synthetic',externalRefundConfirmed:false},adminToken)).status,400);
+ const refund=await req('admin/bookings/'+first.id+'/refund-confirmed',{reason:'Synthetic external refund',externalRefundConfirmed:true},adminToken);
+ assert.equal(refund.status,201);assert.equal(refund.data.status,'cancelled');assert.ok(refund.data.refunded_at);
+ assert.equal((await req('admin/bookings/'+first.id+'/refund-confirmed',{reason:'Repeat',externalRefundConfirmed:true},adminToken)).status,201);
+ const after=(await req('me/bonuses',undefined,a.token)).data;assert.equal(after.balance,0);assert.equal(after.history.filter((x:any)=>x.operation==='reverse').length,1);
+ assert.ok((await req('slots?date='+day,undefined,a.token)).data.some((s:any)=>s.court_id===court.id&&s.starts_at===slots[0].starts_at));
+ await req('admin/bonus',{clientId:a.user.id,delta:200,reason:'Synthetic correction',requestKey:'acceptance-credit'},adminToken);
+ const second=await make(1);
+ assert.equal((await req('admin/bonus',{clientId:a.user.id,appointmentId:second.id,delta:-100,reason:'Synthetic debit',requestKey:'acceptance-debit'},receptionToken)).status,201);
+ assert.equal((await req('admin/bookings/'+second.id+'/no-show',{},a.token)).status,403);
+ assert.equal((await req('admin/bookings/'+second.id+'/no-show',{},receptionToken)).status,409);
+ // Backdate only this synthetic fixture; no real member data.
+ await db.query("UPDATE appointments SET starts_at=now()-interval '2 days',ends_at=now()-interval '2 days'+interval '1 hour' WHERE id=$1",[second.id]);
+ const noShow=await req('admin/bookings/'+second.id+'/no-show',{},receptionToken);assert.equal(noShow.status,201);assert.equal(noShow.data.status,'no_show');
+ assert.equal((await req('admin/bookings/'+second.id+'/no-show',{},receptionToken)).status,201);
+ assert.equal((await req('me/bonuses',undefined,a.token)).data.balance,200);
+ const history=(await req('admin/customer/'+a.user.id+'/bonuses',undefined,adminToken)).data.history;
+ assert.ok(history.some((x:any)=>x.staff_username&&x.id&&x.reason==='BOOKING_NO_SHOW'));
+ assert.ok((await req('me/inbox',undefined,a.token)).data.some((x:any)=>x.kind==='booking_no_show'));
+});
+test('acceptance: minutes QR, staff role change/revoke, protected journal and safe public links',async()=>{
+ const c=await login('+77000000072');
+ const plan=(await req('admin/plans',{name:'Acceptance minutes',days:30,limitType:'minutes',allowance:120},adminToken)).data;
+ assert.equal((await req('admin/membership',{clientId:c.user.id,planId:plan.id},adminToken)).status,201);
+ const qr=(await req('me/qr',{},c.token)).data.qr;
+ const visit=await req('admin/checkin',{qr,minutes:45},receptionToken);assert.equal(visit.status,201);assert.equal(visit.data.visit.consumed_units,45);
+ assert.equal((await req('admin/checkin',{qr,minutes:45},receptionToken)).status,409);
+ assert.equal((await req('me',undefined,c.token)).data.membership.remaining,75);
+ const day=new Date(Date.now()+5*3600000).toISOString().slice(0,10);
+ assert.equal((await req('admin/visits?date='+day,undefined,c.token)).status,403);
+ assert.ok((await req('admin/visits?date='+day,undefined,receptionToken)).data.some((v:any)=>v.id===visit.data.visit.id));
+ const staff=(await req('admin/staff',{username:'acceptance-staff',password:'synthetic-long-password',role:'reception'},adminToken)).data;
+ assert.equal((await req('admin/staff',undefined,receptionToken)).status,403);
+ const loginStaff=await req('auth/staff',{username:'acceptance-staff',password:'synthetic-long-password'});
+ assert.equal(loginStaff.status,201);assert.equal((await req('admin/staff/'+staff.id,{role:'admin',active:true},loginStaff.data.token)).status,403);
+ assert.equal((await req('admin/staff/'+staff.id,{role:'reception',active:false},adminToken)).status,201);
+ assert.equal((await req('admin/visits?date='+day,undefined,loginStaff.data.token)).status,401);
+ assert.equal((await req('admin/customer?phone='+encodeURIComponent("'+7700' OR 1=1"),undefined,receptionToken)).status,400);
+ const old=process.env.PUBLIC_TERMS_URL;try{
+ process.env.PUBLIC_TERMS_URL='javascript:alert(1)';assert.equal((await req('public/links')).data.termsUrl,null);
+ process.env.PUBLIC_TERMS_URL='https://terms.example.invalid';assert.equal((await req('public/links')).data.termsUrl,'https://terms.example.invalid/');
+ }finally{if(old===undefined)delete process.env.PUBLIC_TERMS_URL;else process.env.PUBLIC_TERMS_URL=old;}
+});

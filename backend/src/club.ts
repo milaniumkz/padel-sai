@@ -57,6 +57,7 @@ export class ClubService{
     await lockClient(q,clientId);
     const old=await one(q,'SELECT * FROM appointments WHERE client_id=$1 AND request_key=$2',[clientId,key]);
     if(old){if(old.court_id!==courtId||new Date(old.starts_at).getTime()!==start.getTime()||old.price_kzt!==expected)throw conflict('REQUEST_KEY_REUSED');return old;}
+    if(!await one(q,'SELECT 1 FROM club_settings WHERE singleton AND configured'))throw conflict('CLUB_NOT_CONFIGURED');
     const c=await one(q,'SELECT * FROM courts WHERE id=$1 AND active FOR UPDATE',[courtId]);if(!c)throw missing();
     if(c.price_kzt!==expected)throw conflict('PRICE_CHANGED');
     const slot=await one(q,`SELECT ($1::timestamptz AT TIME ZONE 'Asia/Almaty')::date AS day,
@@ -69,18 +70,58 @@ export class ClubService{
     await notify(q,clientId,'booking_confirmed','booking:'+booked!.id,{bookingId:booked!.id});await audit(q,a,'book','appointment',booked!.id);return booked;
   });}catch(e:any){if(e?.code==='23P01')throw conflict('SLOT_TAKEN');throw e;}
  }
+ private async restoreDebits(q:Q,a:Actor,r:any,reason:string){
+   const debits=(await q.query("SELECT b.id,b.delta FROM bonus_ledger b WHERE b.appointment_id=$1 AND operation='redeem' FOR UPDATE",[r.id])).rows;
+   for(const debit of debits){
+     const rows=(await q.query('SELECT a.*, l.expires_at FROM bonus_allocations a JOIN bonus_lots l ON l.ledger_id=a.lot_id WHERE a.debit_ledger_id=$1 AND a.restored_at IS NULL FOR UPDATE OF a,l',[debit.id])).rows;let restored=0;
+     for(const allocation of rows){if(+new Date(allocation.expires_at)>Date.now()){await q.query('UPDATE bonus_lots SET remaining=remaining+$2 WHERE ledger_id=$1',[allocation.lot_id,allocation.units]);restored+=allocation.units;}await q.query('UPDATE bonus_allocations SET restored_at=now() WHERE debit_ledger_id=$1 AND lot_id=$2',[debit.id,allocation.lot_id]);}
+     if(restored>0)await q.query("INSERT INTO bonus_ledger(client_id,staff_id,appointment_id,delta,operation,reason,request_key) VALUES($1,$2,$3,$4,'reverse',$5,$6) ON CONFLICT DO NOTHING",[r.client_id,a.role==='client'?null:a.id,r.id,restored,reason,'reverse:'+debit.id]);
+   }
+ }
  async cancel(a:Actor,id0:unknown){
   const id=uuid(id0);const preview=await one(db,"SELECT client_id FROM appointments WHERE id=$1 AND kind='booking'",[id]);if(!preview||a.role==='client'&&a.id!==preview.client_id)throw missing();
   return tx(async q=>{
    await lockClient(q,preview.client_id);const r=await one(q,"SELECT * FROM appointments WHERE id=$1 AND kind='booking' FOR UPDATE",[id]);if(!r||a.role==='client'&&a.id!==r.client_id)throw missing();
    if(r.status==='cancelled')return r;if(r.paid_at)throw conflict('PAID_BOOKING_REQUIRES_STAFF_REVIEW');if(r.status!=='confirmed')throw conflict('BOOKING_NOT_CANCELLABLE');
-   const set=await one(q,'SELECT cancellation_minutes FROM club_settings WHERE singleton');
+   const set=await one(q,'SELECT cancellation_minutes,cancel_bonus_policy FROM club_settings WHERE singleton');
    if(a.role==='client'&&+new Date(r.starts_at)-Date.now()<set!.cancellation_minutes*60000)throw conflict('CANCELLATION_DEADLINE');
-   const debits=(await q.query("SELECT b.id,b.delta FROM bonus_ledger b WHERE b.appointment_id=$1 AND operation='redeem' FOR UPDATE",[id])).rows;
-   for(const debit of debits){const rows=(await q.query('SELECT a.*, l.expires_at FROM bonus_allocations a JOIN bonus_lots l ON l.ledger_id=a.lot_id WHERE a.debit_ledger_id=$1 AND a.restored_at IS NULL FOR UPDATE OF a,l',[debit.id])).rows;let restored=0;
-     for(const allocation of rows){if(+new Date(allocation.expires_at)>Date.now()){await q.query('UPDATE bonus_lots SET remaining=remaining+$2 WHERE ledger_id=$1',[allocation.lot_id,allocation.units]);restored+=allocation.units;}await q.query('UPDATE bonus_allocations SET restored_at=now() WHERE debit_ledger_id=$1 AND lot_id=$2',[debit.id,allocation.lot_id]);}
-     if(restored>0)await q.query("INSERT INTO bonus_ledger(client_id,staff_id,appointment_id,delta,operation,reason,request_key) VALUES($1,$2,$3,$4,'reverse','BOOKING_CANCELLED',$5) ON CONFLICT DO NOTHING",[r.client_id,a.role==='client'?null:a.id,id,restored,'reverse:'+debit.id]);}
+   if(set!.cancel_bonus_policy==='restore_unexpired')await this.restoreDebits(q,a,r,'BOOKING_CANCELLED');
    const result=await one(q,"UPDATE appointments SET status='cancelled' WHERE id=$1 RETURNING *",[id]);await notify(q,r.client_id,'booking_cancelled','cancel:'+id,{bookingId:id});await audit(q,a,'cancel','appointment',id);return result;
+  });
+ }
+ async noShow(a:Actor,id0:unknown){
+  if(a.role==='client')throw new ForbiddenException();const id=uuid(id0);
+  const preview=await one(db,"SELECT client_id FROM appointments WHERE id=$1 AND kind='booking'",[id]);if(!preview)throw missing();
+  return tx(async q=>{await lockClient(q,preview.client_id);const r=await one(q,"SELECT *,ends_at<=now() ended FROM appointments WHERE id=$1 AND kind='booking' FOR UPDATE",[id]);
+   if(!r)throw missing();if(r.status==='no_show')return r;if(r.status!=='confirmed'||!r.ended)throw conflict('NO_SHOW_NOT_ALLOWED');
+   const s=await one(q,'SELECT no_show_bonus_policy FROM club_settings WHERE singleton');
+   // A paid booking's discount remains part of the settled service until a separate confirmed refund.
+   if(!r.paid_at&&s!.no_show_bonus_policy==='restore_unexpired')await this.restoreDebits(q,a,r,'BOOKING_NO_SHOW');
+   const result=await one(q,"UPDATE appointments SET status='no_show' WHERE id=$1 RETURNING *",[id]);await notify(q,r.client_id,'booking_no_show','no-show:'+id,{bookingId:id});await audit(q,a,'no_show','appointment',id);return result;
+  });
+ }
+ async refundPaid(a:Actor,id0:unknown,b:any){
+  if(a.role!=='admin')throw new ForbiddenException();const id=uuid(id0),reason=string(b.reason,160);
+  if(b.externalRefundConfirmed!==true)throw invalid('REFUND_CONFIRMATION_REQUIRED');
+  const preview=await one(db,"SELECT client_id FROM appointments WHERE id=$1 AND kind='booking'",[id]);if(!preview)throw missing();
+  return tx(async q=>{await lockClient(q,preview.client_id);const r=await one(q,"SELECT * FROM appointments WHERE id=$1 AND kind='booking' FOR UPDATE",[id]);if(!r)throw missing();
+   if(r.refunded_at)return r;if(!r.paid_at||!['confirmed','no_show'].includes(r.status))throw conflict('REFUND_REVIEW_REQUIRED');
+   const s=await one(q,'SELECT refund_bonus_policy FROM club_settings WHERE singleton');
+   await expireLots(q,r.client_id);
+   // Reverse only unspent earned bonuses. Never create a fictitious negative balance
+   // or claim a banking operation occurred. Spent earned bonuses require club review.
+   const earn=await one(q,"SELECT b.id,b.delta,l.remaining,l.expires_at FROM bonus_ledger b JOIN bonus_lots l ON l.ledger_id=b.id WHERE b.appointment_id=$1 AND b.operation='earn' FOR UPDATE OF b,l",[id]);
+   if(earn){
+     const spent=Number((await one(q,'SELECT coalesce(sum(units),0) used FROM bonus_allocations WHERE lot_id=$1 AND restored_at IS NULL',[earn.id]))!.used);
+     if(spent>0)throw conflict('REFUND_BONUS_REVIEW_REQUIRED');
+     if(earn.remaining>0&&+new Date(earn.expires_at)>Date.now()){
+       await q.query('UPDATE bonus_lots SET remaining=0 WHERE ledger_id=$1',[earn.id]);
+       await q.query("INSERT INTO bonus_ledger(client_id,staff_id,appointment_id,delta,operation,reason,request_key) VALUES($1,$2,$3,$4,'reverse',$5,$6) ON CONFLICT DO NOTHING",[r.client_id,a.id,id,-earn.remaining,'REFUND_CONFIRMED','refund-earn:'+earn.id]);
+     }
+   }
+   if(s!.refund_bonus_policy==='restore_unexpired')await this.restoreDebits(q,a,r,'REFUND_CONFIRMED');
+   const result=await one(q,"UPDATE appointments SET status='cancelled',refunded_at=now(),refunded_by=$2,refund_reason=$3 WHERE id=$1 RETURNING *",[id,a.id,reason]);
+   await notify(q,r.client_id,'booking_cancelled','refund:'+id,{bookingId:id});await audit(q,a,'refund_confirmed','appointment',id,{reason});return result;
   });
  }
  async qr(id:string){
@@ -110,11 +151,11 @@ export class ClubService{
    await audit(q,a,'checkin','visit',v!.id,{source});return {allowed:true,visit:v,membershipUsed:!!m};
   });
  }
- async bonuses(id:string){return {balance:await bonusBalance(db,id),history:(await db.query('SELECT id,delta,operation,reason,created_at,expires_at FROM bonus_ledger WHERE client_id=$1 ORDER BY created_at DESC LIMIT 200',[id])).rows,settings:await this.settings()};}
+ async bonuses(id:string,staffView=false){return tx(async q=>{await lockClient(q,id);await expireLots(q,id);const columns=staffView?'b.id,b.delta,b.operation,b.reason,b.created_at,b.expires_at,b.appointment_id,b.request_key,s.username staff_username':'b.id,b.delta,b.operation,b.reason,b.created_at,b.expires_at';return {balance:await bonusBalance(q,id),history:(await q.query('SELECT '+columns+' FROM bonus_ledger b LEFT JOIN staff s ON s.id=b.staff_id WHERE b.client_id=$1 ORDER BY b.created_at DESC LIMIT 200',[id])).rows,settings:await one(q,'SELECT * FROM club_settings WHERE singleton')};});}
  async markPaid(a:Actor,id0:unknown){
   const id=uuid(id0),preview=await one(db,"SELECT client_id FROM appointments WHERE id=$1 AND kind='booking'",[id]);if(!preview)throw missing();
   return tx(async q=>{await lockClient(q,preview.client_id);const r=await one(q,'SELECT * FROM appointments WHERE id=$1 FOR UPDATE',[id]);if(!r||!['confirmed','visited'].includes(r.status))throw conflict('BOOKING_NOT_PAYABLE');if(r.paid_at)return r;
-   const s=await one(q,'SELECT * FROM club_settings WHERE singleton');const paid=await one(q,'UPDATE appointments SET paid_at=now() WHERE id=$1 RETURNING *',[id]);const redeemed=Number((await one(q,"SELECT coalesce(-sum(delta),0) AS used FROM bonus_ledger WHERE appointment_id=$1 AND operation='redeem'",[id]))!.used);const amount=Math.floor(Math.max(0,r.price_kzt-redeemed)*s!.bonus_rate_bps/10000);
+   const s=await one(q,'SELECT * FROM club_settings WHERE singleton');const paid=await one(q,'UPDATE appointments SET paid_at=now() WHERE id=$1 RETURNING *',[id]);const redeemed=Number((await one(q,"SELECT coalesce(-sum(delta),0) AS used FROM bonus_ledger WHERE appointment_id=$1 AND operation='redeem'",[id]))!.used);const raw=Math.max(0,r.price_kzt-redeemed)*s!.bonus_rate_bps/10000;const amount=s!.bonus_rounding==='ceil'?Math.ceil(raw):s!.bonus_rounding==='nearest'?Math.round(raw):Math.floor(raw);
    if(amount>0){await expireLots(q,r.client_id);await bonusAdd(q,r.client_id,a.id,amount,'earn','BOOKING_PAID','earn:'+id,id,s!.bonus_validity_days);await notify(q,r.client_id,'bonus_earned','earn:'+id,{delta:amount});}
    await audit(q,a,'mark_paid','appointment',id);return paid;});
  }
@@ -130,7 +171,7 @@ export class ClubService{
       const used=Number((await one(q,"SELECT coalesce(-sum(delta),0) AS used FROM bonus_ledger WHERE appointment_id=$1 AND operation='redeem'",[appointment]))!.used);
       if(used-delta>Math.floor(booking.price_kzt*s!.bonus_redeem_max_bps/10000))throw conflict('REDEEM_LIMIT');
     }else if(a.role!=='admin')throw invalid('BOOKING_REQUIRED');allocations=await useLots(q,client,-delta);}
-    const op=appointment&&delta<0?'redeem':'adjust';const r=await bonusAdd(q,client,a.id,delta,op,reason,key,appointment,s!.bonus_validity_days);for(const allocation of allocations)await q.query('INSERT INTO bonus_allocations(debit_ledger_id,lot_id,units) VALUES($1,$2,$3)',[r!.id,allocation.lotId,allocation.units]);await audit(q,a,op,'bonus',r!.id);return r;
+    const op=appointment&&delta<0?'redeem':'adjust';const r=await bonusAdd(q,client,a.id,delta,op,reason,key,appointment,s!.bonus_validity_days);for(const allocation of allocations)await q.query('INSERT INTO bonus_allocations(debit_ledger_id,lot_id,units) VALUES($1,$2,$3)',[r!.id,allocation.lotId,allocation.units]);await audit(q,a,op,'bonus',r!.id,{reason,delta,appointment});return r;
   });
  }
  async inbox(id:string){return (await db.query('SELECT id,kind,body,read_at,created_at FROM notifications WHERE client_id=$1 ORDER BY created_at DESC LIMIT 100',[id])).rows;}
