@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:padel_sai/main.dart';
 import 'package:padel_sai/api.dart';
+import 'package:padel_sai/logout_queue.dart';
 
 class MemoryStore implements SessionStore {
   final Map<String, String> data;
@@ -109,6 +110,49 @@ class FakeApi implements ClubApi {
   }
 }
 
+class SwitchingApi extends FakeApi {
+  bool online = true;
+  final revoked = <String>{};
+  final revocationAuth = <String?>[];
+  int loginCount = 0;
+  @override
+  Future<dynamic> post(String path, Json body) async {
+    if (path == 'auth/revoke-pending') {
+      revocationAuth.add(token);
+      if (!online) throw const ApiError('NETWORK_UNAVAILABLE', 0);
+      revoked.add(body['proof'] as String);
+      return {'ok': true};
+    }
+    if (path == 'auth/verify') {
+      loginCount++;
+      return {'token': 'b' * 43};
+    }
+    return super.post(path, body);
+  }
+
+  @override
+  Future<dynamic> get(String path) async {
+    if (path == 'me') {
+      final result = Map<String, dynamic>.from(me);
+      result['user'] = {
+        'name': token == 'a' * 43 ? 'Алексей' : 'Борис',
+        'phone': '+77000000000',
+        'language': 'ru',
+      };
+      return result;
+    }
+    if (path == 'me/inbox') {
+      return [
+        {
+          'kind': token == 'a' * 43 ? 'booking_confirmed' : 'bonus_earned',
+          'created_at': '2026-12-30T10:00:00Z',
+        },
+      ];
+    }
+    return super.get(path);
+  }
+}
+
 void main() {
   testWidgets('WhatsApp login follows phone, consent, code, then club', (
     tester,
@@ -164,5 +208,85 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Мои бонусы'), findsOneWidget);
     expect(find.text('1 250'), findsWidgets);
+  });
+  testWidgets('offline logout, signed-out retry, B login and inbox isolation', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final api = SwitchingApi();
+    final store = MemoryStore({'token': 'a' * 43});
+    await tester.pumpWidget(PadelApp(api: api, store: store));
+    await tester.pumpAndSettle();
+    expect(find.text('Привет, Алексей!'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.notifications_none).first);
+    await tester.pumpAndSettle();
+    expect(find.text('Бронь подтверждена'), findsOneWidget);
+    Navigator.of(tester.element(find.text('Бронь подтверждена'))).pop();
+    await tester.pumpAndSettle();
+    api.online = false;
+    await tester.tap(find.byIcon(Icons.account_circle_outlined));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Выйти'));
+    await tester.tap(find.text('Выйти'));
+    await tester.pumpAndSettle();
+    expect(api.token, isNull);
+    expect(store.data['token'], isNull);
+    expect(find.text('Привет, Алексей!'), findsNothing);
+    expect(
+      store.data[LogoutQueue.storageKey],
+      contains(LogoutQueue.proof('a' * 43)),
+    );
+    expect(api.revoked, isEmpty);
+    api.online = true;
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    expect(api.revoked, contains(LogoutQueue.proof('a' * 43)));
+    expect(api.token, isNull);
+    expect(store.data[LogoutQueue.storageKey], isNull);
+    await tester.enterText(find.byType(TextField), '+77000000000');
+    await tester.ensureVisible(find.byType(CheckboxListTile));
+    await tester.tap(find.byType(CheckboxListTile));
+    await tester.pump();
+    await tester.ensureVisible(find.text('Получить код в WhatsApp'));
+    await tester.tap(find.text('Получить код в WhatsApp'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '123456');
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Войти'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Войти'));
+    await tester.pumpAndSettle();
+    expect(find.text('Привет, Борис!'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.notifications_none).first);
+    await tester.pumpAndSettle();
+    expect(find.text('Начислены бонусы'), findsOneWidget);
+    expect(find.text('Бронь подтверждена'), findsNothing);
+    expect(api.revocationAuth, everyElement(isNull));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+  });
+  testWidgets('restart during logout never reopens A and retries proof', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final api = SwitchingApi()..online = false;
+    final a = 'a' * 43;
+    final store = MemoryStore({'token': a});
+    final queue = LogoutQueue(api, store);
+    await queue.remember(a);
+    await tester.pumpWidget(PadelApp(api: api, store: store));
+    await tester.pumpAndSettle();
+    expect(api.token, isNull);
+    expect(find.text('Привет, Алексей!'), findsNothing);
+    expect(find.text('Получить код в WhatsApp'), findsOneWidget);
+    expect(store.data['token'], isNull);
+    expect(store.data[LogoutQueue.storageKey], contains(LogoutQueue.proof(a)));
+    api.online = true;
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    expect(api.revoked, contains(LogoutQueue.proof(a)));
+    expect(store.data[LogoutQueue.storageKey], isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
   });
 }

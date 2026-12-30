@@ -4,6 +4,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 
+import 'revocation_storage_stub.dart'
+    if (dart.library.js_interop) 'revocation_storage_web.dart'
+    as logout_storage;
+
 typedef Json = Map<String, dynamic>;
 
 class ApiError implements Exception {
@@ -74,15 +78,34 @@ abstract class SessionStore {
   Future<void> write(String key, String? value);
 }
 
-class SecureSessionStore implements SessionStore {
+abstract class RevocationProofStore {
+  Future<void> acknowledgeRevocation(String proof);
+}
+
+class SecureSessionStore implements SessionStore, RevocationProofStore {
   final FlutterSecureStorage _store = const FlutterSecureStorage();
   final Map<String, String> _web = {};
+  static const _revocationKey = 'pending_logout_revocations_v1';
   @override
-  Future<String?> read(String key) =>
-      kIsWeb ? Future.value(_web[key]) : _store.read(key: key);
+  Future<void> acknowledgeRevocation(String proof) async {
+    if (kIsWeb) logout_storage.acknowledgeRevocation(proof);
+  }
+
+  @override
+  Future<String?> read(String key) async {
+    if (kIsWeb && key == _revocationKey) {
+      return logout_storage.readRevocations();
+    }
+    return kIsWeb ? _web[key] : await _store.read(key: key);
+  }
+
   @override
   Future<void> write(String key, String? value) async {
     if (kIsWeb) {
+      if (key == _revocationKey) {
+        logout_storage.writeRevocations(value);
+        return;
+      }
       if (value == null) {
         _web.remove(key);
       } else {

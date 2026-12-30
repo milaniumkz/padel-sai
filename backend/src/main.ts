@@ -13,6 +13,7 @@ class Api{
  @Post('auth/request') async request(@Body() b:any,@Req() req:any){return this.auth.issue(b.phone,req.ip);}
  @Post('auth/verify') async verify(@Body() b:any,@Req() req:any){return this.auth.verify(b.phone,b.code,b.challengeId,b.accept,req.ip);}
  @Post('auth/staff') staffLogin(@Body() b:any,@Req() r:any){return this.auth.staffLogin(b.username,b.password,r.ip);}
+ @Post('auth/revoke-pending') revokePending(@Body() b:any,@Req() r:any){return this.auth.revokePending(b.proof,r.ip);}
  @Post('auth/logout') logout(@Headers('authorization') h:string){return this.auth.revoke(h);}
  @Get('me') async me(@Headers('authorization') h:string){return this.club.me((await this.auth.actor(h,clients)).id);}
  @Post('me/profile') async profile(@Headers('authorization') h:string,@Body() b:any){return this.club.profile((await this.auth.actor(h,clients)).id,b);}

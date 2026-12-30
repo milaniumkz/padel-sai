@@ -1,4 +1,4 @@
-import {Injectable,OnModuleInit,OnModuleDestroy,BadRequestException} from '@nestjs/common';
+import {Injectable,OnModuleInit,OnModuleDestroy,BadRequestException,UnauthorizedException} from '@nestjs/common';
 import {initializeApp,applicationDefault,getApps} from 'firebase-admin/app';
 import {getMessaging} from 'firebase-admin/messaging';
 import {db,one,tx} from './db';import {string,sha} from './security';
@@ -9,7 +9,12 @@ export class PushService implements OnModuleInit,OnModuleDestroy {
  onModuleDestroy(){clearInterval(this.timer);}
  async register(client:string,header:string,b:any){
  const tok=string(b.token,4096),platform=string(b.platform,10);if(!['ios','android','web'].includes(platform))throw new BadRequestException('INVALID_PLATFORM');
- await db.query("INSERT INTO push_devices(client_id,session_hash,token,platform) VALUES($1,$2,$3,$4) ON CONFLICT(token) DO UPDATE SET client_id=excluded.client_id,session_hash=excluded.session_hash,platform=excluded.platform,active=true,updated_at=CASE WHEN push_devices.client_id<>excluded.client_id OR push_devices.session_hash<>excluded.session_hash THEN now() ELSE push_devices.updated_at END",[client,sha(header.slice(7)),tok,platform]);return {ok:true};
+ const hash=sha(header.slice(7));
+ await tx(async q=>{
+   // Serialize with logout to stop a delayed old-account registration after revocation.
+   const session=await one(q,'SELECT token_hash FROM sessions WHERE token_hash=$1 AND client_id=$2 AND revoked_at IS NULL AND expires_at>now() FOR UPDATE',[hash,client]);
+   if(!session)throw new UnauthorizedException();
+ await q.query("INSERT INTO push_devices(client_id,session_hash,token,platform) VALUES($1,$2,$3,$4) ON CONFLICT(token) DO UPDATE SET client_id=excluded.client_id,session_hash=excluded.session_hash,platform=excluded.platform,active=true,updated_at=CASE WHEN push_devices.client_id<>excluded.client_id OR push_devices.session_hash<>excluded.session_hash THEN now() ELSE push_devices.updated_at END",[client,hash,tok,platform]); });return {ok:true};
  }
  async tick(){
  if(this.busy)return;this.busy=true;
@@ -33,7 +38,7 @@ export class PushService implements OnModuleInit,OnModuleDestroy {
  const d=await one(db,`SELECT d.token,c.language,n.kind FROM push_devices d JOIN clients c ON c.id=d.client_id AND c.deleted_at IS NULL JOIN sessions s ON s.token_hash=d.session_hash AND s.revoked_at IS NULL AND s.expires_at>now() JOIN notifications n ON n.id=$1 AND n.client_id=d.client_id AND n.created_at>=d.updated_at WHERE d.id=$2 AND d.active`,[j.notification_id,j.device_id]);
  if(!d){await db.query('UPDATE push_delivery SET failed_at=now() WHERE notification_id=$1 AND device_id=$2',[j.notification_id,j.device_id]);continue;}
  try{
- await getMessaging().send({token:d.token,notification:{title:'PADEL SAI',body:d.language==='kk'?'Клубта жаңа хабарландыру':'Новое уведомление клуба'},data:{kind:'club_update'},android:{collapseKey:'club_update'},apns:{headers:{'apns-collapse-id':'club_update'}},webpush:{notification:{tag:'club_update',icon:'/icons/Icon-192.png'}}});
+ await getMessaging().send({token:d.token,notification:{title:'PADEL SAI',body:d.language==='kk'?'Клубта жаңа хабарландыру':'Новое уведомление клуба'},data:{kind:'club_update'},android:{collapseKey:'club_update',ttl:30000},apns:{headers:{'apns-collapse-id':'club_update','apns-expiration':String(Math.floor(Date.now()/1000)+30)}},webpush:{headers:{TTL:'30'},notification:{tag:'club_update',icon:'/icons/Icon-192.png'}}});
  await db.query('UPDATE push_delivery SET sent_at=now() WHERE notification_id=$1 AND device_id=$2',[j.notification_id,j.device_id]);
  }catch(e:any){const unregistered=e?.code==='messaging/registration-token-not-registered'||e?.code==='messaging/invalid-registration-token';
  if(unregistered)await db.query('UPDATE push_devices SET active=false WHERE id=$1',[j.device_id]);

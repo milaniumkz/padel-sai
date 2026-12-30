@@ -6,6 +6,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:uuid/uuid.dart';
 import 'api.dart';
 import 'push.dart';
+import 'logout_queue.dart';
 
 const ink = Color(0xff111923),
     lime = Color(0xffd4f34a),
@@ -92,7 +93,7 @@ class PadelApp extends StatefulWidget {
   State<PadelApp> createState() => _PadelAppState();
 }
 
-class _PadelAppState extends State<PadelApp> {
+class _PadelAppState extends State<PadelApp> with WidgetsBindingObserver {
   Json? me;
   bool busy = true;
   bool kk = false;
@@ -111,10 +112,16 @@ class _PadelAppState extends State<PadelApp> {
     },
   );
   final _noticeKey = GlobalKey<ScaffoldMessengerState>();
+  late final _logoutQueue = LogoutQueue(api, widget.store);
+  Timer? _logoutRetry;
+  int _retrySeconds = 5;
+  bool _loggingOut = false;
+  bool _disposed = false;
   ClubApi get api => widget.api;
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     restore();
     unawaited(_push.prepare());
   }
@@ -122,12 +129,20 @@ class _PadelAppState extends State<PadelApp> {
   Future<void> restore() async {
     try {
       kk = await widget.store.read('lang') == 'kk';
+      await _logoutQueue.load();
       api.token = await widget.store.read('token');
+      if (api.token != null && _logoutQueue.containsBearer(api.token!)) {
+        // Crash may occur after persisting logout but before clearing bearer.
+        api.token = null;
+        await widget.store.write('token', null);
+        await widget.store.write('pending_booking', null);
+        unawaited(_push.retire());
+      }
       if (api.token != null) {
         try {
           me = Map<String, dynamic>.from(await api.get('me'));
           kk = me?['user']?['language'] == 'kk';
-          unawaited(_push.attach(api));
+          unawaited(_syncLogout());
         } catch (e) {
           if (e is ApiError && e.status == 401) {
             await widget.store.write('token', null);
@@ -139,6 +154,7 @@ class _PadelAppState extends State<PadelApp> {
       }
     } finally {
       if (mounted) setState(() => busy = false);
+      unawaited(_syncLogout());
     }
   }
 
@@ -146,13 +162,15 @@ class _PadelAppState extends State<PadelApp> {
     api.token = result['token'];
     await widget.store.write('token', api.token);
     await refresh();
-    unawaited(_push.attach(api));
+    unawaited(_syncLogout());
   }
 
   Future<void> refresh() async {
+    final session = api.token;
+    if (session == null) return;
     try {
       final x = Map<String, dynamic>.from(await api.get('me'));
-      if (mounted) {
+      if (mounted && api.token == session) {
         setState(() {
           me = x;
           offline = false;
@@ -160,6 +178,7 @@ class _PadelAppState extends State<PadelApp> {
         });
       }
     } catch (e) {
+      if (api.token != session) return;
       if (e is ApiError && e.status == 401) {
         await clearSession();
       } else {
@@ -169,24 +188,64 @@ class _PadelAppState extends State<PadelApp> {
     }
   }
 
+  Future<bool> _syncLogout({bool explicit = false}) async {
+    _logoutRetry?.cancel();
+    final ready = await _logoutQueue.drain();
+    if (_disposed) return false;
+    if (!ready) {
+      // This runs even on the login screen and after app resume.
+      final delay = _retrySeconds;
+      _retrySeconds = (_retrySeconds * 2).clamp(5, 60);
+      _logoutRetry = Timer(Duration(seconds: delay), () {
+        unawaited(_syncLogout());
+      });
+      return false;
+    }
+    _retrySeconds = 5;
+    if (api.token == null || _loggingOut) return false;
+    final attached = await _push.attach(api, explicit: explicit);
+    // A token deletion can be in flight during an account switch; retry
+    // without prompting once it has finished.
+    if (!attached && _push.isRetiring && !_disposed) {
+      _logoutRetry = Timer(const Duration(seconds: 5), () {
+        unawaited(_syncLogout());
+      });
+    }
+    return attached;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_syncLogout());
+    }
+  }
+
   Future<void> clearSession() async {
-    _push.detach();
+    unawaited(_push.retire());
     api.token = null;
-    await widget.store.write('token', null);
-    await widget.store.write('pending_booking', null);
+    _noticeKey.currentState?.clearSnackBars();
     if (mounted) {
       setState(() {
         me = null;
         offline = false;
       });
     }
+    await widget.store.write('token', null);
+    await widget.store.write('pending_booking', null);
   }
 
   Future<void> logout() async {
+    if (_loggingOut) return;
+    _loggingOut = true;
+    final session = api.token;
+    _push.detach();
     try {
-      await api.post('auth/logout', {});
-    } finally {
+      if (session != null) await _logoutQueue.remember(session);
       await clearSession();
+    } finally {
+      _loggingOut = false;
+      unawaited(_syncLogout());
     }
   }
 
@@ -197,6 +256,9 @@ class _PadelAppState extends State<PadelApp> {
 
   @override
   void dispose() {
+    _disposed = true;
+    WidgetsBinding.instance.removeObserver(this);
+    _logoutRetry?.cancel();
     _push.detach();
     super.dispose();
   }
@@ -257,7 +319,7 @@ class _PadelAppState extends State<PadelApp> {
             logout: logout,
             changeLanguage: language,
             onExpired: clearSession,
-            enablePush: () => _push.attach(api, explicit: true),
+            enablePush: () => _syncLogout(explicit: true),
           )
         : offline && api.token != null
         ? Scaffold(
@@ -578,10 +640,12 @@ class _ClubState extends State<ClubShell> {
       : Map<String, dynamic>.from(widget.me['upcoming']);
   Future<void> action(Future<void> Function() f) async {
     if (loading) return;
+    final session = widget.api.token;
     setState(() => loading = true);
     try {
       await f();
     } catch (e) {
+      if (!mounted || widget.api.token != session) return;
       if (e is ApiError && e.status == 401) {
         await widget.onExpired();
       } else if (mounted) {
@@ -845,8 +909,12 @@ class _ClubState extends State<ClubShell> {
   Future<void> profile() async {
     final controller = TextEditingController(text: user['name'] ?? '');
     bool lang = widget.kk;
-    await showModalBottomSheet(
-      context: context,
+    final navigator = Navigator.of(context);
+    final route = ModalBottomSheetRoute<String>(
+      capturedThemes: InheritedTheme.capture(
+        from: context,
+        to: navigator.context,
+      ),
       isScrollControlled: true,
       backgroundColor: cream,
       builder: (c) => StatefulBuilder(
@@ -985,8 +1053,7 @@ class _ClubState extends State<ClubShell> {
                       if (ok == true) {
                         try {
                           await widget.api.post('me/delete', {});
-                          if (c.mounted) Navigator.pop(c);
-                          await widget.onExpired();
+                          if (c.mounted) Navigator.pop(c, 'expired');
                         } catch (e) {
                           if (c.mounted) {
                             ScaffoldMessenger.of(c).showSnackBar(
@@ -1004,10 +1071,7 @@ class _ClubState extends State<ClubShell> {
                     ),
                   ),
                   TextButton(
-                    onPressed: () async {
-                      Navigator.pop(c);
-                      await widget.logout();
-                    },
+                    onPressed: () => Navigator.pop(c, 'logout'),
                     child: Text(t('Выйти', 'Шығу')),
                   ),
                 ],
@@ -1017,12 +1081,22 @@ class _ClubState extends State<ClubShell> {
         ),
       ),
     );
-    controller.dispose();
+    String? result;
+    try {
+      result = await navigator.push(route);
+      await route.completed;
+    } finally {
+      controller.dispose();
+    }
+    if (!mounted) return;
+    if (result == 'logout') await widget.logout();
+    if (result == 'expired') await widget.onExpired();
   }
 
   Future<void> inbox() => action(() async {
+    final session = widget.api.token;
     final items = List<dynamic>.from(await widget.api.get('me/inbox'));
-    if (!mounted) return;
+    if (!mounted || widget.api.token != session) return;
     showModalBottomSheet(
       context: context,
       backgroundColor: cream,
@@ -1064,7 +1138,7 @@ class _ClubState extends State<ClubShell> {
         ),
       ),
     );
-    await widget.api.post('me/inbox/read', {});
+    if (widget.api.token == session) await widget.api.post('me/inbox/read', {});
   });
 }
 

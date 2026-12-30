@@ -134,3 +134,36 @@ test('encrypted WhatsApp archive preserves previous successful backup on size li
  const restored=join(root,'restored.zip');await store.extract({session:name,path:restored});assert.deepEqual(await readFile(restored),bytes);
  }finally{await store.delete({session:name});await rm(root,{recursive:true,force:true});if(previous===undefined)delete process.env.WHATSAPP_SESSION_MAX_BYTES;else process.env.WHATSAPP_SESSION_MAX_BYTES=previous;}
 });
+test('offline logout proof revokes only A and prevents delayed push registration; B sees only B',async()=>{
+ const {sha}=await import('../src/security');const {PushService}=await import('../src/push');
+ const a=await login('+77000000081'),b=await login('+77000000082');
+ const device='synthetic-account-switch-device';
+ const revokeProof=sha('padel-sai-logout-v1:'+sha(a.token));
+ assert.equal((await req('me/push-token',{token:device,platform:'web'},a.token)).status,201);
+ await db.query("INSERT INTO notifications(client_id,kind,unique_key) VALUES($1,'booking_confirmed','synthetic-inbox-A')",[a.user.id]);
+ assert.ok((await req('me/inbox',undefined,a.token)).data.some((x:any)=>x.kind==='booking_confirmed'));
+ // A has signed out locally but network request failed: registration still active.
+ assert.equal((await db.query('SELECT active FROM push_devices WHERE token=$1',[device])).rows[0].active,true);
+ // Proof cannot authenticate, and an invalid proof cannot disclose existence.
+ assert.equal((await req('me/inbox',undefined,revokeProof)).status,401);
+ assert.equal((await req('auth/revoke-pending',{proof:'not-a-valid-proof'})).status,400);
+ assert.equal((await req('auth/revoke-pending',{proof:'f'.repeat(64)})).status,201);
+ // Connectivity restored: A's revocation is independent of current bearer.
+ assert.equal((await req('auth/revoke-pending',{proof:revokeProof},b.token)).status,201);
+ assert.equal((await req('auth/revoke-pending',{proof:revokeProof})).status,201);
+ assert.equal((await req('me/inbox',undefined,a.token)).status,401);
+ assert.equal((await req('me',undefined,b.token)).status,200);
+ assert.equal((await req('me/push-token',{token:device,platform:'web'},a.token)).status,401);
+ assert.equal((await req('me/push-token',{token:device,platform:'web'},b.token)).status,201);
+ await db.query("INSERT INTO notifications(client_id,kind,unique_key) VALUES($1,'bonus_earned','synthetic-inbox-B')",[b.user.id]);
+ const inbox=(await req('me/inbox',undefined,b.token)).data;
+ assert.ok(inbox.some((x:any)=>x.kind==='bonus_earned'));assert.ok(!inbox.some((x:any)=>x.kind==='booking_confirmed'));
+ await app.get(PushService).tick();
+ const deliveries=await db.query("SELECT n.client_id,n.unique_key FROM push_delivery p JOIN notifications n ON n.id=p.notification_id JOIN push_devices d ON d.id=p.device_id WHERE d.token=$1",[device]);
+ assert.deepEqual(deliveries.rows,[{client_id:b.user.id,unique_key:'synthetic-inbox-B'}]);
+ // Online logout remains compatible, and a racing registration cannot resurrect it.
+ const result=await Promise.all([req('me/push-token',{token:device,platform:'web'},b.token),req('auth/logout',{},b.token)]);
+ assert.equal(result[1].status,201);assert.ok([201,401].includes(result[0].status));
+ const final=await db.query('SELECT client_id,active FROM push_devices WHERE token=$1',[device]);assert.deepEqual(final.rows,[{client_id:b.user.id,active:false}]);
+ assert.equal((await req('me/inbox',undefined,b.token)).status,401);
+});

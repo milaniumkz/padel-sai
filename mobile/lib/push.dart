@@ -12,6 +12,10 @@ class PushRegistrar {
   bool _initialized = false;
   Future<bool>? _preparing;
   bool _busy = false;
+  int _generation = 0;
+  Future<void>? _activeAttach;
+  Future<void>? _retiring;
+  bool get isRetiring => _retiring != null;
   static const enabled = bool.fromEnvironment('FCM_ENABLED');
   static const vapid = String.fromEnvironment('FIREBASE_VAPID_PUBLIC_KEY');
   final VoidCallback? onNotification;
@@ -69,8 +73,17 @@ class PushRegistrar {
     }
   }
 
-  Future<bool> attach(ClubApi api, {bool explicit = false}) async {
+  Future<bool> attach(ClubApi api, {bool explicit = false}) {
+    if (_retiring != null || _busy) return Future.value(false);
+    final operation = _attach(api, explicit: explicit);
+    _activeAttach = operation.then<void>((_) {});
+    return operation.whenComplete(() => _activeAttach = null);
+  }
+
+  Future<bool> _attach(ClubApi api, {required bool explicit}) async {
     final session = api.token;
+    final generation = _generation;
+    bool current() => api.token == session && generation == _generation;
     if (!enabled || session == null || _busy) return false;
     if (_session == session) return true;
     _busy = true;
@@ -88,27 +101,27 @@ class PushRegistrar {
           settings.authorizationStatus != AuthorizationStatus.provisional) {
         return false;
       }
-      if (api.token != session) return false;
+      if (!current()) return false;
       if (!kIsWeb) await messaging.setAutoInitEnabled(true);
       if (platform == 'ios') {
         String? apns;
-        for (var i = 0; i < 5 && api.token == session; i++) {
+        for (var i = 0; i < 5 && current(); i++) {
           apns = await messaging.getAPNSToken();
           if (apns != null) break;
           await Future<void>.delayed(const Duration(seconds: 1));
         }
-        if (apns == null || api.token != session) return false;
+        if (apns == null || !current()) return false;
       }
       await _refresh?.cancel();
       await _messages?.cancel();
       Future<bool> register(String token) async {
-        if (api.token != session) return false;
+        if (!current()) return false;
         try {
           await api.post('me/push-token', {
             'token': token,
             'platform': platform,
           });
-          return api.token == session;
+          return current();
         } catch (_) {
           return false;
         }
@@ -118,13 +131,14 @@ class PushRegistrar {
       // ignore: deprecated_member_use
       final token = await messaging.getToken(vapidKey: kIsWeb ? vapid : null);
       if (token == null || !await register(token)) return false;
+      if (!current()) return false;
       _session = session;
       // ignore: deprecated_member_use
       _refresh = messaging.onTokenRefresh.listen(
         (token) => unawaited(register(token)),
       );
       _messages = FirebaseMessaging.onMessage.listen((_) {
-        if (api.token == session) onNotification?.call();
+        if (current()) onNotification?.call();
       });
       return true;
     } catch (_) {
@@ -134,7 +148,30 @@ class PushRegistrar {
     }
   }
 
+  /// Best effort local FCM invalidation. The server revocation queue is
+  /// authoritative for offline failures. A new account cannot attach while
+  /// an older token deletion is in flight.
+  Future<void> retire() {
+    detach();
+    if (!enabled || platform == null) return Future.value();
+    return _retiring ??= _retire().whenComplete(() => _retiring = null);
+  }
+
+  Future<void> _retire() async {
+    await _activeAttach;
+    try {
+      if (!await prepare()) return;
+      final messaging = FirebaseMessaging.instance;
+      if (!kIsWeb) await messaging.setAutoInitEnabled(false);
+      // ignore: deprecated_member_use
+      await messaging.deleteToken();
+    } catch (_) {
+      // May fail offline; durable server revocation is retried separately.
+    }
+  }
+
   void detach() {
+    ++_generation;
     _session = null;
     unawaited(_refresh?.cancel());
     unawaited(_messages?.cancel());

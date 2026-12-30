@@ -39,7 +39,7 @@ export class AuthService{
       const u=await one(q,'INSERT INTO clients(phone,consents_at) VALUES($1,now()) ON CONFLICT(phone) DO UPDATE SET consents_at=now() WHERE clients.deleted_at IS NULL RETURNING id,phone,name,language',[n]);
       if(!u)return null;
       // A pending deletion remains pending until club review; OTP proves possession for repeat request.
-      const access=token();await q.query("INSERT INTO sessions(token_hash,client_id,expires_at) VALUES($1,$2,now()+interval '90 days')",[sha(access),u.id]);
+      const access=token();await q.query("INSERT INTO sessions(token_hash,client_id,expires_at,revocation_hash) VALUES($1,$2,now()+interval '90 days',$3)",[sha(access),u.id,sha(sha('padel-sai-logout-v1:'+sha(access)))]);
       return {token:access,user:u};
    });
    if(!out)throw new UnauthorizedException('OTP_INVALID_OR_EXPIRED');return out;
@@ -61,5 +61,22 @@ export class AuthService{
    if(!roles.includes(a.role))throw new ForbiddenException();
    return a;
  }
- async revoke(header:string|undefined){if(header?.startsWith('Bearer ')){const hash=sha(header.slice(7));await tx(async q=>{await q.query('UPDATE sessions SET revoked_at=now() WHERE token_hash=$1',[hash]);await q.query('UPDATE push_devices SET active=false WHERE session_hash=$1',[hash]);});}return {ok:true};}
+ private async revokeSession(q:Q,hash:string){
+   await q.query('UPDATE sessions SET revoked_at=coalesce(revoked_at,now()) WHERE token_hash=$1',[hash]);
+   await q.query('UPDATE push_devices SET active=false WHERE session_hash=$1',[hash]);
+ }
+ async revoke(header:string|undefined){
+   const v=/^Bearer ([A-Za-z0-9_-]{43})$/.exec(header||'');
+   if(v)await tx(q=>this.revokeSession(q,sha(v[1])));
+   return {ok:true};
+ }
+ async revokePending(proof:unknown,ip:string){
+   if(typeof proof!=='string'||! /^[a-f0-9]{64}$/.test(proof))throw new BadRequestException('INVALID_REVOCATION');
+   await this.throttle('revoke:ip:'+ip,120,600);
+   await tx(async q=>{
+     const row=await one(q,'SELECT token_hash FROM sessions WHERE revocation_hash=$1 AND client_id IS NOT NULL FOR UPDATE',[sha(proof)]);
+     if(row)await this.revokeSession(q,row.token_hash);
+   });
+   return {ok:true};
+ }
 }
