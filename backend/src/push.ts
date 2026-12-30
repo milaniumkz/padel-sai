@@ -5,10 +5,10 @@ import {db,one,tx} from './db';import {string,sha} from './security';
 @Injectable()
 export class PushService implements OnModuleInit,OnModuleDestroy {
  private timer?:NodeJS.Timeout;private busy=false;
- onModuleInit(){if(process.env.FCM_ENABLED==='1'&&!getApps().length)initializeApp({credential:applicationDefault()});if(process.env.NODE_ENV!=='test')this.timer=setInterval(()=>void this.tick().catch(()=>console.error('Push cycle failed')),30000);}
+ onModuleInit(){if(process.env.FCM_ENABLED==='1'){const id=process.env.FCM_PROJECT_ID;if(id!=='padel-sai-milanium')throw Error('FCM_PROJECT_ID must identify PADEL SAI');if(!getApps().length)initializeApp({credential:applicationDefault(),projectId:id});else if(getApps()[0].options.projectId!==id)throw Error('Unexpected Firebase project');}if(process.env.NODE_ENV!=='test')this.timer=setInterval(()=>void this.tick().catch(()=>console.error('Push cycle failed')),30000);}
  onModuleDestroy(){clearInterval(this.timer);}
  async register(client:string,header:string,b:any){
- const tok=string(b.token,4096),platform=string(b.platform,10);if(!['ios','android'].includes(platform))throw new BadRequestException('INVALID_PLATFORM');
+ const tok=string(b.token,4096),platform=string(b.platform,10);if(!['ios','android','web'].includes(platform))throw new BadRequestException('INVALID_PLATFORM');
  await db.query("INSERT INTO push_devices(client_id,session_hash,token,platform) VALUES($1,$2,$3,$4) ON CONFLICT(token) DO UPDATE SET client_id=excluded.client_id,session_hash=excluded.session_hash,platform=excluded.platform,active=true,updated_at=CASE WHEN push_devices.client_id<>excluded.client_id OR push_devices.session_hash<>excluded.session_hash THEN now() ELSE push_devices.updated_at END",[client,sha(header.slice(7)),tok,platform]);return {ok:true};
  }
  async tick(){
@@ -33,7 +33,7 @@ export class PushService implements OnModuleInit,OnModuleDestroy {
  const d=await one(db,`SELECT d.token,c.language,n.kind FROM push_devices d JOIN clients c ON c.id=d.client_id AND c.deleted_at IS NULL JOIN sessions s ON s.token_hash=d.session_hash AND s.revoked_at IS NULL AND s.expires_at>now() JOIN notifications n ON n.id=$1 AND n.client_id=d.client_id AND n.created_at>=d.updated_at WHERE d.id=$2 AND d.active`,[j.notification_id,j.device_id]);
  if(!d){await db.query('UPDATE push_delivery SET failed_at=now() WHERE notification_id=$1 AND device_id=$2',[j.notification_id,j.device_id]);continue;}
  try{
- await getMessaging().send({token:d.token,notification:{title:'PADEL SAI',body:d.language==='kk'?'Клубта жаңа хабарландыру':'Новое уведомление клуба'},data:{kind:'club_update'},android:{collapseKey:'club_update'},apns:{headers:{'apns-collapse-id':'club_update'}}});
+ await getMessaging().send({token:d.token,notification:{title:'PADEL SAI',body:d.language==='kk'?'Клубта жаңа хабарландыру':'Новое уведомление клуба'},data:{kind:'club_update'},android:{collapseKey:'club_update'},apns:{headers:{'apns-collapse-id':'club_update'}},webpush:{notification:{tag:'club_update',icon:'/icons/Icon-192.png'}}});
  await db.query('UPDATE push_delivery SET sent_at=now() WHERE notification_id=$1 AND device_id=$2',[j.notification_id,j.device_id]);
  }catch(e:any){const unregistered=e?.code==='messaging/registration-token-not-registered'||e?.code==='messaging/invalid-registration-token';
  if(unregistered)await db.query('UPDATE push_devices SET active=false WHERE id=$1',[j.device_id]);

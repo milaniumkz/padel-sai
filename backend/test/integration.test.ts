@@ -97,3 +97,15 @@ test('public deletion support is independent of WhatsApp and release config fail
  assert.equal((await req('account/support')).data.url,'https://support.example.invalid/deletion');
  }finally{if(old===undefined) delete process.env.ACCOUNT_SUPPORT_URL;else process.env.ACCOUNT_SUPPORT_URL=old;}
 });
+
+test('web push registration is limited to authenticated clients and revoked with sessions',async()=>{
+ const c=await login('+77000000098');
+ assert.equal((await req('me/push-token',{token:'synthetic-web-device-token',platform:'web'})).status,401);
+ assert.equal((await req('me/push-token',{token:'synthetic-web-device-token',platform:'web'},adminToken)).status,403);
+ assert.equal((await req('me/push-token',{token:'synthetic-web-device-token',platform:'web'},c.token)).status,201);
+ const first=await db.query("SELECT platform,active FROM push_devices WHERE client_id=$1",[c.user.id]);
+ assert.deepEqual(first.rows,[{platform:'web',active:true}]);
+ await req('auth/logout',{},c.token);
+ const second=await db.query("SELECT active FROM push_devices WHERE client_id=$1",[c.user.id]);
+ assert.equal(second.rows[0].active,false);
+});

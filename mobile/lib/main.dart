@@ -97,12 +97,26 @@ class _PadelAppState extends State<PadelApp> {
   bool busy = true;
   bool kk = false;
   bool offline = false;
-  final PushRegistrar _push = PushRegistrar();
+  late final PushRegistrar _push = PushRegistrar(
+    onNotification: () {
+      if (mounted) {
+        _noticeKey.currentState?.showSnackBar(
+          SnackBar(
+            content: Text(
+              kk ? 'Клубта жаңа хабарландыру' : 'Новое уведомление клуба',
+            ),
+          ),
+        );
+      }
+    },
+  );
+  final _noticeKey = GlobalKey<ScaffoldMessengerState>();
   ClubApi get api => widget.api;
   @override
   void initState() {
     super.initState();
     restore();
+    unawaited(_push.prepare());
   }
 
   Future<void> restore() async {
@@ -190,6 +204,7 @@ class _PadelAppState extends State<PadelApp> {
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'PADEL SAI',
+    scaffoldMessengerKey: _noticeKey,
     debugShowCheckedModeBanner: false,
     locale: Locale(kk ? 'kk' : 'ru'),
     localizationsDelegates: const [
@@ -242,6 +257,7 @@ class _PadelAppState extends State<PadelApp> {
             logout: logout,
             changeLanguage: language,
             onExpired: clearSession,
+            enablePush: () => _push.attach(api, explicit: true),
           )
         : offline && api.token != null
         ? Scaffold(
@@ -516,6 +532,7 @@ class ClubShell extends StatefulWidget {
   final bool kk;
   final Future<void> Function() refresh, logout, onExpired;
   final ValueChanged<bool> changeLanguage;
+  final Future<bool> Function() enablePush;
   const ClubShell({
     super.key,
     required this.api,
@@ -526,6 +543,7 @@ class ClubShell extends StatefulWidget {
     required this.logout,
     required this.changeLanguage,
     required this.onExpired,
+    required this.enablePush,
   });
   @override
   State<ClubShell> createState() => _ClubState();
@@ -886,6 +904,32 @@ class _ClubState extends State<ClubShell> {
                     },
                     child: Text(t('Сохранить', 'Сақтау')),
                   ),
+                  if (PushRegistrar.enabled)
+                    TextButton(
+                      onPressed: () async {
+                        final ok = await widget.enablePush();
+                        if (c.mounted) {
+                          ScaffoldMessenger.of(c).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                ok
+                                    ? t(
+                                        'Уведомления подключены',
+                                        'Хабарландыру қосылды',
+                                      )
+                                    : t(
+                                        'Не удалось подключить. Проверьте разрешения и повторите.',
+                                        'Рұқсаттарды тексеріп, қайталаңыз.',
+                                      ),
+                              ),
+                            ),
+                          );
+                        }
+                      },
+                      child: Text(
+                        t('Включить уведомления', 'Хабарландыру қосу'),
+                      ),
+                    ),
                   TextButton(
                     onPressed: () => showDialog(
                       context: c,

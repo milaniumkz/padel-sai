@@ -47,10 +47,27 @@ jobs:
           flutter-version: 3.44.1
           cache: true
       - run: flutter pub get
+      - name: Prepare registered PADEL SAI client configuration
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          SAI_FIREBASE_CLIENT_CONFIG_B64: ${{ secrets.SAI_FIREBASE_CLIENT_CONFIG_B64 }}
+        run: |
+          test -n "$SAI_FIREBASE_CLIENT_CONFIG_B64"
+          umask 077
+          mkdir -p "$RUNNER_TEMP/sai-firebase"
+          python3 -c 'import os,base64,sys;sys.stdout.buffer.write(base64.b64decode(os.environ["SAI_FIREBASE_CLIENT_CONFIG_B64"]))' | tar -xzf - -C "$RUNNER_TEMP/sai-firebase"
+          python3 scripts/prepare_firebase.py "$RUNNER_TEMP/sai-firebase" --output "$RUNNER_TEMP/sai-firebase/firebase-defines.json"
+          echo "FCM_DEFINE_FILE=$RUNNER_TEMP/sai-firebase/firebase-defines.json" >> "$GITHUB_ENV"
       - run: flutter analyze
       - run: flutter test
-      - run: flutter build web --release --dart-define=API_BASE_URL=https://example.invalid
-      - run: flutter build apk --debug --dart-define=API_BASE_URL=https://example.invalid
+      - run: |
+          args=()
+          if [ -n "${FCM_DEFINE_FILE:-}" ]; then args+=(--dart-define-from-file="$FCM_DEFINE_FILE"); fi
+          flutter build web --release --dart-define=API_BASE_URL=https://example.invalid "${args[@]}"
+      - run: |
+          args=()
+          if [ -n "${FCM_DEFINE_FILE:-}" ]; then args+=(--dart-define-from-file="$FCM_DEFINE_FILE"); fi
+          flutter build apk --debug --dart-define=API_BASE_URL=https://example.invalid "${args[@]}"
   ios-compile:
     runs-on: macos-latest
     defaults:
@@ -63,4 +80,18 @@ jobs:
           flutter-version: 3.44.1
           cache: true
       - run: flutter pub get
-      - run: flutter build ios --debug --no-codesign --dart-define=API_BASE_URL=https://example.invalid
+      - name: Prepare registered PADEL SAI client configuration
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          SAI_FIREBASE_CLIENT_CONFIG_B64: ${{ secrets.SAI_FIREBASE_CLIENT_CONFIG_B64 }}
+        run: |
+          test -n "$SAI_FIREBASE_CLIENT_CONFIG_B64"
+          umask 077
+          mkdir -p "$RUNNER_TEMP/sai-firebase"
+          python3 -c 'import os,base64,sys;sys.stdout.buffer.write(base64.b64decode(os.environ["SAI_FIREBASE_CLIENT_CONFIG_B64"]))' | tar -xzf - -C "$RUNNER_TEMP/sai-firebase"
+          python3 scripts/prepare_firebase.py "$RUNNER_TEMP/sai-firebase" --output "$RUNNER_TEMP/sai-firebase/firebase-defines.json"
+          echo "FCM_DEFINE_FILE=$RUNNER_TEMP/sai-firebase/firebase-defines.json" >> "$GITHUB_ENV"
+      - run: |
+          args=()
+          if [ -n "${FCM_DEFINE_FILE:-}" ]; then args+=(--dart-define-from-file="$FCM_DEFINE_FILE"); fi
+          flutter build ios --debug --no-codesign --dart-define=API_BASE_URL=https://example.invalid "${args[@]}"
