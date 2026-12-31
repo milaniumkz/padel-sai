@@ -1,0 +1,75 @@
+name: Deploy PADEL SAI
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sai-production
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 35
+    env:
+      SAI_IMAGE: padel-sai-api:${{ github.sha }}
+      SAI_ORIGIN: ${{ vars.SAI_PUBLIC_ORIGIN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify backend image off-server
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$SAI_IMAGE" backend
+          ./scripts/qa-small-vps.sh
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.44.1
+          cache: true
+      - name: Build production web app
+        working-directory: mobile
+        env:
+          SAI_FIREBASE_CLIENT_CONFIG_B64: ${{ secrets.SAI_FIREBASE_CLIENT_CONFIG_B64 }}
+        run: |
+          set -euo pipefail
+          [[ "$SAI_ORIGIN" =~ ^https://[A-Za-z0-9.-]+$ ]]
+          test -n "$SAI_FIREBASE_CLIENT_CONFIG_B64"
+          umask 077
+          mkdir -p "$RUNNER_TEMP/sai-firebase"
+          python3 -c 'import os,base64,sys;sys.stdout.buffer.write(base64.b64decode(os.environ["SAI_FIREBASE_CLIENT_CONFIG_B64"]))' | tar -xzf - -C "$RUNNER_TEMP/sai-firebase"
+          python3 scripts/prepare_firebase.py "$RUNNER_TEMP/sai-firebase" --output "$RUNNER_TEMP/sai-firebase/firebase-defines.json"
+          flutter pub get
+          flutter analyze
+          flutter test
+          flutter build web --release --dart-define=API_BASE_URL="$SAI_ORIGIN" --dart-define-from-file="$RUNNER_TEMP/sai-firebase/firebase-defines.json"
+      - name: Prepare verified release bundle
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          printf '%s\n' "$SAI_IMAGE" "$(docker image inspect --format '{{.Id}}' "$SAI_IMAGE")" "$GITHUB_SHA" > release/image-identity.txt
+          docker save "$SAI_IMAGE" | gzip -1 > release/padel-sai-api.tar.gz
+          cp compose.production.yaml release/
+          cp -a mobile/build/web release/web
+          (cd release && find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/SAI-SHA256SUMS")
+          cp "$RUNNER_TEMP/SAI-SHA256SUMS" release/SHA256SUMS
+          tar -cf "$RUNNER_TEMP/sai-release.tar" -C release .
+      - name: Deploy via restricted server command
+        env:
+          DEPLOY_KEY: ${{ secrets.SAI_DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.SAI_DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.SAI_DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/sai-ssh"
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/sai-ssh/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/sai-ssh/known_hosts"
+          trap 'rm -rf "$RUNNER_TEMP/sai-ssh"' EXIT
+          ssh -i "$RUNNER_TEMP/sai-ssh/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/sai-ssh/known_hosts" -o ServerAliveInterval=20 root@"$DEPLOY_HOST" deploy < "$RUNNER_TEMP/sai-release.tar"
+      - name: Verify public strict HTTPS
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --retry 5 --retry-all-errors "$SAI_ORIGIN/api/v1/health" | grep -q '"ok":true'
+          curl --fail --silent --show-error "$SAI_ORIGIN/admin/" >/dev/null
+          curl --fail --silent --show-error "$SAI_ORIGIN/" >/dev/null
+          echo "Public HTTPS checks passed for $GITHUB_SHA"

@@ -66,6 +66,7 @@ export async function bootstrap(port=Number(process.env.PORT||3000)){
  if(process.env.NODE_ENV!=='test'&&process.env.OTP_PROVIDER==='test')throw Error('TEST_OTP_PROHIBITED');
  secret('OTP_HMAC_SECRET');secret('QR_HMAC_SECRET');if(!process.env.DATABASE_URL||(process.env.NODE_ENV==='production'&&process.env.DATABASE_URL.includes('replace_with_random_')))throw Error('DATABASE_URL required and must be configured');
  const app=await NestFactory.create<NestExpressApplication>(AppModule,{logger:['error','warn'],bodyParser:true});
+ if(process.env.TRUST_LOCAL_PROXY==='1')app.set('trust proxy',1);
  app.enableShutdownHooks();app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],imgSrc:["'self'",'data:'],connectSrc:["'self'"],scriptSrc:["'self'"],styleSrc:["'self'"]}}}));
  app.use((req:any,res:any,next:any)=>{res.setHeader('Cache-Control','no-store');next();});
  const origin=process.env.WEB_ORIGIN;if(origin)app.enableCors({origin,methods:['GET','POST'],allowedHeaders:['Authorization','Content-Type'],credentials:false});
